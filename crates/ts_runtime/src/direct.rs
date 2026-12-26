@@ -319,7 +319,10 @@ impl Message<StunAddress> for DirectActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: StunAddress, _ctx: &mut Context<Self, Self::Reply>) {
-        self.stun_addr = Some(msg.addr);
+        if self.stun_addr == msg.0 {
+            return;
+        }
+        self.stun_addr = msg.0;
         if let Err(error) = self.publish_endpoints().await {
             tracing::debug!(%error, "publishing local endpoints");
         }

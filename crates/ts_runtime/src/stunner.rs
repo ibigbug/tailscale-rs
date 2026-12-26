@@ -20,35 +20,37 @@ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("stunner");
 pub struct Stunner {
     env: Env,
     servers: Vec<SocketAddr>,
+    missed: bool,
 }
 
 impl Stunner {
     #[tracing::instrument(skip_all, fields(n_server = self.servers.len()), level = "trace")]
-    async fn try_stun(&self) {
-        if self.servers.is_empty() {
-            tracing::debug!("skipping stun, servers not populated yet");
-            return;
-        }
-
-        for &server in &self.servers {
-            if let Ok(Some(x)) =
+    async fn try_stun(&mut self) {
+        // Try at most three servers per 20 s tick. Rotate after misses so
+        // one unreachable region cannot hide working ones further down.
+        for _ in 0..self.servers.len().min(3) {
+            let server = self.servers[0];
+            if let Ok(Some(addr)) =
                 tokio::time::timeout(Duration::from_secs(3), self.stun_once(server)).await
             {
-                tracing::debug!(stun_addr = %x);
-
-                self.env
-                    .publish(StunAddress {
-                        addr: x,
-                        measured: Instant::now(),
-                    })
-                    .await
-                    .unwrap();
-
+                self.report(Some(addr)).await;
                 return;
             }
+            self.servers.rotate_left(1);
         }
+        self.report(None).await;
+    }
 
-        tracing::warn!("failed to stun");
+    async fn report(&mut self, addr: Option<SocketAddr>) {
+        // A single lost round need not invalidate a working NAT mapping.
+        // On the second miss clear the retained address for all subscribers.
+        let was_missing = std::mem::replace(&mut self.missed, addr.is_none());
+        if addr.is_none() && !was_missing {
+            return;
+        }
+        if let Err(error) = self.env.publish(StunAddress(addr)).await {
+            tracing::debug!(%error, "publishing public address");
+        }
     }
 
     async fn stun_once(&self, ep: SocketAddr) -> Option<SocketAddr> {
@@ -65,11 +67,8 @@ impl Stunner {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct StunAddress {
-    pub addr: SocketAddr,
-    pub measured: Instant,
-}
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct StunAddress(pub Option<SocketAddr>);
 
 #[derive(Copy, Clone)]
 struct Tick;
@@ -97,6 +96,7 @@ impl kameo::Actor for Stunner {
         Ok(Self {
             env,
             servers: vec![],
+            missed: false,
         })
     }
 }
@@ -153,18 +153,20 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
             });
 
         // Loop over these servers separately since we can't hold a kv store iterator over an await point.
-        for host in use_dns {
-            let addr = tokio::net::lookup_host(host)
-                .await
-                .ok()
-                .and_then(|mut x| x.next());
-
-            let Some(addr) = addr else {
-                continue;
-            };
-
-            tracing::trace!(%addr, "identified stun server (with dns)");
-            self.servers.push(addr);
+        // Leave room for the binding attempts before the next tick.
+        if tokio::time::timeout(Duration::from_secs(5), async {
+            for host in use_dns {
+                if let Ok(mut addresses) = tokio::net::lookup_host(host).await
+                    && let Some(addr) = addresses.next()
+                {
+                    self.servers.push(addr);
+                }
+            }
+        })
+        .await
+        .is_err()
+        {
+            tracing::debug!("timed out resolving STUN servers");
         }
 
         tracing::debug!(n_server = self.servers.len(), "updated stun servers");
@@ -217,7 +219,36 @@ impl Message<IncomingStunMsg> for StunRoundtripper {
             return;
         }
 
-        let _ = self.resp.take().unwrap().send((addr, Instant::now()));
+        if let Some(tx) = self.resp.take() {
+            let _ = tx.send((addr, Instant::now()));
+        }
         ctx.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::retained_bus::GetRetained;
+
+    #[tokio::test(start_paused = true)]
+    async fn one_miss_is_tolerated_but_stale_addresses_expire()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let env = Env::new(ts_keys::NodeState::generate());
+        let mut stunner = Stunner {
+            env: env.clone(),
+            servers: vec![],
+            missed: false,
+        };
+        let observed = async || env.bus.ask(GetRetained::<StunAddress>::default()).await;
+        let addr = Some(SocketAddr::from(([192, 0, 2, 5], 4242)));
+        stunner.report(addr).await;
+        stunner.try_stun().await;
+        assert_eq!(observed().await?, Some(StunAddress(addr)));
+        stunner.try_stun().await;
+        assert_eq!(observed().await?, Some(StunAddress(None)));
+        stunner.report(addr).await;
+        assert_eq!(observed().await?, Some(StunAddress(addr)));
+        Ok(())
     }
 }

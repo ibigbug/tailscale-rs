@@ -148,6 +148,15 @@ pub async fn dial_region_tcp<'c>(
 ///
 /// Returns `None` iff the server has both IPv4 and IPv6 configured as [`IpUsage::Disable`].
 pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, Error> {
+    if matches!(
+        (server.ipv4, server.ipv6),
+        (IpUsage::UseDns, IpUsage::UseDns)
+    ) {
+        // Both families share a hostname. Resolve once and stagger attempts.
+        return Ok(Some(
+            ts_http_util::connect_tcp(&server.hostname, server.https_port).await?,
+        ));
+    }
     let mut js = JoinSet::new();
 
     // TODO(npry): respect ipv6 preference. The go client just adds a flat 200ms sleep to
@@ -155,11 +164,13 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
 
     js.spawn(dial_by_ipusage(
         server.ipv4,
+        false,
         server.hostname.clone(),
         server.https_port,
     ));
     js.spawn(dial_by_ipusage(
         server.ipv6,
+        true,
         server.hostname.clone(),
         server.https_port,
     ));
@@ -167,9 +178,7 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
     let mut last_error = None;
 
     while let Some(task) = js.join_next().await {
-        // A JoinError is either a cancellation (not the case by inspection) or a task panic.
-        // Hence, this unwrap just forwards the inner panic, which is the behavior we want here.
-        match task.unwrap() {
+        match task.unwrap_or_else(|error| Err(io::Error::other(error))) {
             Ok(Some(stream)) => return Ok(Some(stream)),
             Ok(None) => {
                 continue;
@@ -191,6 +200,7 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
 #[tracing::instrument(skip_all, level = "trace")]
 async fn dial_by_ipusage(
     ip: IpUsage<impl Into<IpAddr>>,
+    ipv6: bool,
     hostname: String,
     port: u16,
 ) -> io::Result<Option<TcpStream>> {
@@ -201,6 +211,12 @@ async fn dial_by_ipusage(
 
             TcpStream::connect((ip, port)).await.map(Some)
         }
-        IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
+        IpUsage::UseDns => {
+            let addresses: Vec<_> = tokio::net::lookup_host((hostname, port))
+                .await?
+                .filter(|addr| addr.is_ipv6() == ipv6)
+                .collect();
+            TcpStream::connect(addresses.as_slice()).await.map(Some)
+        }
     }
 }

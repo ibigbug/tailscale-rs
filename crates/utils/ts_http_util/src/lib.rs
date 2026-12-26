@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 
+use std::{io, net::SocketAddr, time::Duration};
+
 use bytes::Bytes;
 use http::header::{CONNECTION, UPGRADE};
 pub use http::{
@@ -122,13 +124,66 @@ pub fn host_header(u: &url::Url) -> Option<(HeaderName, HeaderValue)> {
     Some((HOST, HeaderValue::from_str(u.host_str()?).ok()?))
 }
 
+/// Connect without allowing a single unreachable DNS answer to exhaust
+/// the entire control or relay connection budget.
+pub async fn connect_tcp(host: &str, port: u16) -> io::Result<TcpStream> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let addresses = tokio::net::lookup_host((host, port)).await?.collect();
+    try_addresses(addresses, TcpStream::connect).await
+}
+
+async fn try_addresses<T>(
+    mut addresses: Vec<SocketAddr>,
+    dial: impl AsyncFn(SocketAddr) -> io::Result<T>,
+) -> io::Result<T> {
+    use futures::{StreamExt, stream::FuturesUnordered};
+    use tokio::time::timeout;
+    let Some(first) = addresses.first() else {
+        return Err(io::ErrorKind::AddrNotAvailable.into());
+    };
+    // Keep the system's first choice but give the other family the next
+    // chance before trying more addresses from the first family.
+    if let Some(index) = addresses
+        .iter()
+        .position(|addr| addr.is_ipv4() != first.is_ipv4())
+    {
+        addresses[1..=index].rotate_right(1);
+    }
+
+    let mut pending = FuturesUnordered::new();
+    let mut last_error = io::Error::from(io::ErrorKind::AddrNotAvailable);
+    let mut addresses = addresses.into_iter().peekable();
+    loop {
+        if let Some(addr) = addresses.next() {
+            pending.push(timeout(Duration::from_secs(5), dial(addr)));
+        }
+        let next = if addresses.peek().is_some() {
+            match timeout(Duration::from_millis(250), pending.next()).await {
+                Ok(result) => result,
+                Err(_) => continue,
+            }
+        } else {
+            pending.next().await
+        };
+        match next {
+            Some(Ok(Ok(stream))) => return Ok(stream),
+            Some(Ok(Err(error))) => last_error = error,
+            Some(Err(_)) => last_error = io::ErrorKind::TimedOut.into(),
+            None => return Err(last_error),
+        }
+    }
+}
+
 async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {
-    let conn = TcpStream::connect((
+    let conn = connect_tcp(
         url.host_str().ok_or(Error::InvalidInput)?,
         url.port_or_known_default()
             .ok_or(Error::InvalidInput)
             .inspect_err(|_err| tracing::error!("unknown url port"))?,
-    ))
+    )
     .await
     .map_err(|e| {
         tracing::error!(error = %e, %url, "dialing tcp");
@@ -158,4 +213,47 @@ async fn dial_tls(
 
             Error::Io
         })
+}
+
+#[cfg(test)]
+mod dial_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_first_family_cannot_starve_the_other() -> io::Result<()> {
+        let start = tokio::time::Instant::now();
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 443));
+        let v4 = SocketAddr::from(([127, 0, 0, 1], 443));
+        for (slow, live) in [(v6, v4), (v4, v6)] {
+            let winner = try_addresses(vec![slow, slow, live], async move |addr| {
+                if addr == slow {
+                    std::future::pending::<()>().await
+                }
+                Ok(addr)
+            })
+            .await?;
+            assert_eq!(winner, live);
+        }
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn immediate_failure_starts_the_next_attempt_without_delay() -> io::Result<()> {
+        let start = tokio::time::Instant::now();
+        let first = SocketAddr::from(([127, 0, 0, 1], 443));
+        let next = SocketAddr::from(([127, 0, 0, 2], 443));
+        assert_eq!(
+            try_addresses(vec![first, next], async move |addr| {
+                if addr == first {
+                    return Err(io::ErrorKind::ConnectionRefused.into());
+                }
+                Ok(addr)
+            })
+            .await?,
+            next
+        );
+        assert!(start.elapsed().is_zero());
+        Ok(())
+    }
 }

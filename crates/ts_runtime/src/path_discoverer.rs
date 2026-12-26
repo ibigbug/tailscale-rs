@@ -211,6 +211,9 @@ struct PeerPd {
     /// to `true` (preventing anything other than the scheduled probe intervals from triggering
     /// probes).
     started_probing: bool,
+    // While falling back to a relay, publish the first confirmed path
+    // immediately. The next full round can still select a faster one.
+    using_direct: bool,
 
     /// Records for current-generation probes (in-flight, or newly succeeded).
     current_probes: HashMap<DynEndpoint, ProbeState>,
@@ -254,6 +257,7 @@ impl PeerPd {
             env,
             peer_id,
             started_probing: false,
+            using_direct: false,
             this_node_endpoints: Default::default(),
             disco_key: Default::default(),
             tx_lookup: Default::default(),
@@ -280,7 +284,8 @@ impl PeerPd {
             .map(|(_, transport, ep)| (*transport, ep.clone()))
     }
 
-    async fn publish_path(&self, ep: Option<(UnderlayTransportId, DynEndpoint)>) {
+    async fn publish_path(&mut self, ep: Option<(UnderlayTransportId, DynEndpoint)>) {
+        self.using_direct = ep.is_some();
         // The parent owns the last route, including across a PeerPd restart.
         if let Err(error) = self
             .env
@@ -344,27 +349,23 @@ impl PeerPd {
                 continue;
             }
 
-            Self::send_disco_ping(
-                &self.env,
+            let transaction = rand::random();
+            Self::send_disco_ping(&self.env, ep.clone(), disco_key, transaction).await;
+            self.current_probes.insert(
                 ep.clone(),
-                disco_key,
-                &mut self.current_probes,
-                &mut self.tx_lookup,
-            )
-            .await;
+                ProbeState::InFlight {
+                    sent: Instant::now(),
+                    transaction,
+                    deadline: None,
+                },
+            );
+            self.tx_lookup.insert(transaction, ep.clone());
         }
         best.map(|(_, ep)| ep)
     }
 
-    // this is an associated fn because we need to do a partial reborrow through self
     #[tracing::instrument(skip_all, fields(?ep, %disco_key, tx_id = tracing::field::Empty))]
-    async fn send_disco_ping(
-        env: &Env,
-        ep: DynEndpoint,
-        disco_key: DiscoPublicKey,
-        probe_state: &mut HashMap<DynEndpoint, ProbeState>,
-        tx_lookup: &mut HashMap<TxId, DynEndpoint>,
-    ) {
+    async fn send_disco_ping(env: &Env, ep: DynEndpoint, disco_key: DiscoPublicKey, tx_id: TxId) {
         // TODO(npry): this currently makes the implicit, awkward, and not-generally-correct
         //   assumption that at most one underlay transport id can carry traffic of a given endpoint
         //   type. this isn't a problem currently because derp (the transport that can currently
@@ -376,7 +377,6 @@ impl PeerPd {
         //   probably it reports back to us that it's issued a ping (with timestamp + txid), so we
         //   can correlate it to a possible returned pong
 
-        let tx_id = rand::random();
         tracing::Span::current()
             .record("tx_id", tracing::field::debug(IterFmt::contiguous(&tx_id)));
 
@@ -390,23 +390,9 @@ impl PeerPd {
             },
         );
 
-        env.publish_noretain(SendDisco {
-            ep: ep.clone(),
-            buf: ping_buf,
-        })
-        .await
-        .unwrap();
-
-        probe_state.insert(
-            ep.clone(),
-            ProbeState::InFlight {
-                sent: Instant::now(),
-                transaction: tx_id,
-                deadline: None,
-            },
-        );
-        tx_lookup.insert(tx_id, ep);
-
+        if let Err(error) = env.publish_noretain(SendDisco { ep, buf: ping_buf }).await {
+            tracing::debug!(%error, "could not send discovery ping");
+        }
         tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&tx_id)), "sent disco ping");
     }
 
@@ -469,12 +455,18 @@ impl Message<ScheduleProbe> for PeerPd {
             self.publish_path(None).await;
             return;
         };
+        let Some(key) = self.disco_key else { return };
+        let env = self.env.clone();
         let check = CheckPath(*transaction);
         let owner = ctx.actor_ref().downgrade();
         *deadline = Some(AbortOnDropHandle::new(tokio::spawn(async move {
             // Do not wait another full probe round after losing a working
             // path. That misses TCP's 7 s retransmit and can stall until 15 s.
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            // Give a single lost ping a second chance. Either reply
+            // completes the same transaction and cancels the timer.
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            Self::send_disco_ping(&env, ep, key, check.0).await;
+            tokio::time::sleep(Duration::from_millis(750)).await;
             if let Some(owner) = owner.upgrade() {
                 let _ = owner.tell(check).await;
             }
@@ -489,8 +481,9 @@ impl Message<CheckPath> for PeerPd {
 
     async fn handle(&mut self, check: CheckPath, _: &mut Context<Self, Self::Reply>) {
         // A pong or a new round can be queued ahead of this message.
-        if let Some(ep) = self.tx_lookup.remove(&check.0) {
-            self.current_probes.remove(&ep);
+        // Keep accepting late replies until the next round replaces
+        // these transactions.
+        if self.tx_lookup.contains_key(&check.0) {
             self.publish_path(self.best_path()).await;
         }
     }
@@ -601,8 +594,14 @@ impl Message<IncomingDiscoMsg> for PeerPd {
 
         tracing::trace!("got pong");
 
-        let Some(ep) = self.tx_lookup.remove(&pong.tx_id) else {
-            tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&pong.tx_id)), "no pong known with this tx id");
+        self.confirm_path(pong.tx_id, msg.transport).await;
+    }
+}
+
+impl PeerPd {
+    async fn confirm_path(&mut self, transaction: TxId, transport: UnderlayTransportId) {
+        let Some(ep) = self.tx_lookup.remove(&transaction) else {
+            tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&transaction)), "no pong known with this tx id");
             return;
         };
 
@@ -622,8 +621,11 @@ impl Message<IncomingDiscoMsg> for PeerPd {
 
         *entry = ProbeState::Success {
             latency: elapsed,
-            transport: msg.transport,
+            transport,
         };
+        if !self.using_direct {
+            self.publish_path(Some((transport, ep))).await;
+        }
     }
 }
 
@@ -711,6 +713,17 @@ mod tests {
         }
     }
 
+    // Simulate the valid pong for the current transaction.
+    struct ConfirmPath;
+    impl Message<ConfirmPath> for PeerPd {
+        type Reply = ();
+        async fn handle(&mut self, _: ConfirmPath, _: &mut Context<Self, Self::Reply>) {
+            if let Some(&transaction) = self.tx_lookup.keys().next() {
+                self.confirm_path(transaction, UnderlayTransportId(1)).await;
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_dead_path_is_withdrawn_before_the_next_round()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -724,10 +737,18 @@ mod tests {
         peer.ask(SeedPath).await?;
         peer.ask(ScheduleProbe).await?;
         let paths = async || env.bus.ask(GetRetained::<BestPaths>::default()).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(850)).await;
         assert!(paths().await?.is_some_and(|p| p.0.len() == 1));
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        peer.ask(ConfirmPath).await?;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(paths().await?.is_some_and(|p| p.0.len() == 1));
+
+        peer.ask(ScheduleProbe).await?;
+        tokio::time::sleep(Duration::from_millis(1600)).await;
         assert!(paths().await?.is_some_and(|p| p.0.is_empty()));
+        peer.ask(ConfirmPath).await?;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(paths().await?.is_some_and(|p| p.0.len() == 1));
         discoverer.stop_gracefully().await?;
         Ok(())
     }

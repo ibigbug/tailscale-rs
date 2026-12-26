@@ -4,7 +4,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 ## Unreleased - January 2027
 
-Put changes for the upcoming release here!
+- Fixed (Rust API, network recovery trial): cloned devices share TCP source port allocation
+  to avoid immediately reusing a recently closed connection to the same peer.
 
 ## [0.8.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.8.1) - 2026-12-22
 

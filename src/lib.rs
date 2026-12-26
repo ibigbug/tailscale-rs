@@ -125,7 +125,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     time::Duration,
 };
@@ -181,6 +181,29 @@ pub struct Device {
     runtime: ts_runtime::ActorRef<ts_runtime::Runtime>,
     channel: Channel,
     shutting_down: Arc<AtomicBool>,
+    ports: Arc<TcpPorts>,
+}
+
+// A randomly repeated source port can collide with a recently closed
+// connection still in TIME-WAIT at the peer. Share one walk of the dynamic
+// range across concurrent connects and all handles to this logical device.
+struct TcpPorts {
+    next: AtomicU16,
+    step: u16,
+}
+
+impl TcpPorts {
+    fn new() -> Self {
+        Self {
+            next: AtomicU16::new(rand::random()),
+            // An odd step visits all 2^14 dynamic ports before repeating.
+            step: rand::random::<u16>() | 1,
+        }
+    }
+
+    fn take(&self) -> u16 {
+        49152 | self.next.fetch_add(self.step, Ordering::Relaxed)
+    }
 }
 
 /// Whether this node is authorized to join the tailnet.
@@ -252,6 +275,7 @@ impl Device {
             runtime: rt,
             channel,
             shutting_down: Arc::new(AtomicBool::new(false)),
+            ports: Arc::new(TcpPorts::new()),
         })
     }
 
@@ -314,8 +338,7 @@ impl Device {
             false => self.ipv6_addr().await?.into(),
         };
 
-        // TODO(npry): collision checking
-        let ephemeral_port = rand::random_range(49152..=u16::MAX);
+        let ephemeral_port = self.ports.take();
 
         self.channel()?
             .tcp_connect((ip, ephemeral_port).into(), remote)
@@ -482,4 +505,21 @@ pub mod keys {
         MachinePublicKey, NetworkLockKeyPair, NetworkLockPrivateKey, NetworkLockPublicKey,
         NodeKeyPair, NodePrivateKey, NodePublicKey, NodeState, PersistState,
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TcpPorts;
+
+    #[test]
+    fn all_dynamic_ports_are_used_before_repeating() {
+        let ports = TcpPorts::new();
+        let first = ports.take();
+        let mut seen = std::collections::HashSet::from([first]);
+        for _ in 1..16384 {
+            let port = ports.take();
+            assert!(port >= 49152 && seen.insert(port));
+        }
+        assert_eq!(ports.take(), first);
+    }
 }

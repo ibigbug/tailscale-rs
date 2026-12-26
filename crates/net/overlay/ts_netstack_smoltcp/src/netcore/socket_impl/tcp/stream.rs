@@ -115,7 +115,7 @@ impl Netstack {
                 } else {
                     sock.close();
                 }
-                self.pending_tcp_closes.push(handle);
+                self.pending_tcp_closes.push((handle, None));
                 Response::Ok
             }
 
@@ -129,8 +129,24 @@ impl Netstack {
 
     /// Drop all TCP sockets that have finished closing.
     #[tracing::instrument(skip_all)]
-    pub(crate) fn drain_tcp_closes(&mut self) {
-        self.pending_tcp_closes.retain(|&handle| {
+    pub(crate) fn drain_tcp_closes(&mut self, now: smoltcp::time::Instant, progress: bool) {
+        // Skip the walk on idle polls unless there is a newly dropped
+        // stream or a deadline has elapsed. Live half-closes are not here.
+        if !progress
+            && self
+                .pending_tcp_closes
+                .last()
+                .is_some_and(|(_, end)| end.is_some())
+            && self
+                .pending_tcp_closes
+                .first()
+                .is_some_and(|(_, end)| end.is_some_and(|at| now < at))
+        {
+            return;
+        }
+        self.pending_tcp_closes.retain_mut(|(handle, end)| {
+            let handle = *handle;
+            let deadline = *end.get_or_insert_with(|| now + smoltcp::time::Duration::from_secs(60));
             let sock = self.socket_set.get::<tcp::Socket>(handle);
             // We have to check sock.remote_endpoint() to ensure RST packets are properly sent on
             // abort(). As of smoltcp 0.14.0, calling sock.abort() sets the socket state to Closed,
@@ -142,8 +158,8 @@ impl Netstack {
             // response to any packets from the peer. It matters more if the peer is silent unless
             // it receives data from us; if the RST isn't sent, the peer might wait forever without
             // realizing this side of the stream had gone away.
-            let should_remove =
-                sock.state() == tcp::State::Closed && sock.remote_endpoint().is_none();
+            let should_remove = now >= deadline
+                || (sock.state() == tcp::State::Closed && sock.remote_endpoint().is_none());
             if should_remove {
                 self.socket_set.remove(handle);
             }
@@ -182,7 +198,7 @@ impl Netstack {
 
             _ => {
                 tracing::warn!("connecting socket was reset or closed");
-                self.pending_tcp_closes.push(handle);
+                self.pending_tcp_closes.push((handle, None));
                 Response::Error(Error::ConnectionReset)
             }
         }

@@ -77,7 +77,7 @@ pub struct Netstack {
     /// See also: [`Netstack::drain_tcp_closes`].
     ///
     /// [1]: smoltcp::socket::tcp::Socket
-    pending_tcp_closes: Vec<SocketHandle>,
+    pending_tcp_closes: Vec<(SocketHandle, Option<smoltcp::time::Instant>)>,
 
     /// If `true`, we've logged a warning that the length of `pending_tcp_closes` exceeds
     /// [`WARN_PENDING_CLOSES`]. This flag prevents us from spamming the logs on every netstack poll
@@ -144,14 +144,21 @@ impl Netstack {
 
     /// Report the next time the netstack should be polled.
     pub fn poll_at(&mut self, now: smoltcp::time::Instant) -> Option<smoltcp::time::Instant> {
-        self.iface.poll_at(now, &self.socket_set)
+        let next = self.iface.poll_at(now, &self.socket_set);
+        // Close deadlines are assigned in insertion order on the first poll
+        // after ownership is released. The oldest one is always first.
+        match self.pending_tcp_closes.first() {
+            Some((_, deadline)) => {
+                let limit = deadline.unwrap_or(now);
+                Some(next.map_or(limit, |at| at.min(limit)))
+            }
+            None => next,
+        }
     }
 
     /// Report the amount of time until the netstack should next be polled.
     pub fn poll_delay(&mut self, now: smoltcp::time::Instant) -> Option<core::time::Duration> {
-        self.iface
-            .poll_delay(now, &self.socket_set)
-            .map(|x| x.into())
+        self.poll_at(now).map(|at| (at.max(now) - now).into())
     }
 
     /// Process all commands available in the command queue.
@@ -270,7 +277,7 @@ impl Netstack {
                         self.socket_set
                             .get_mut::<smoltcp::socket::tcp::Socket>(handle)
                             .abort();
-                        self.pending_tcp_closes.push(handle);
+                        self.pending_tcp_closes.push((handle, None));
                     } else if !resp.is_empty() {
                         self.connecting.push((handle, resp));
                     }
@@ -377,19 +384,7 @@ impl Netstack {
             }
         }
 
-        // NOTE (dylan): changed is only set if one or more sockets sent or received packets. This
-        //      means state transitions that don't involve packets, such as TIME_WAIT->CLOSED,
-        //      won't cause drain_tcp_closes() to be called. This could lead to the
-        //      pending_tcp_closes buffer filling up with CLOSED sockets that never get removed:
-        //      for example, if a bunch of sockets communicate, enter TIME_WAIT, and no other
-        //      packets are sent/received to trigger a drain. The alternatives are to
-        //      unconditionally call drain_tcp_closes(), which would force a walk of
-        //      pending_tcp_closes on every poll, or a background garbage collection task that
-        //      calls drain_tcp_closes() on a timer. I'm not convinced this is a real-world problem,
-        //      so I'm punting for now but calling it out.
-        if changed {
-            self.drain_tcp_closes();
-        }
+        self.drain_tcp_closes(now, changed);
 
         changed
     }
@@ -517,7 +512,7 @@ impl Netstack {
                 self.socket_set
                     .get_mut::<smoltcp::socket::tcp::Socket>(*handle)
                     .abort();
-                self.pending_tcp_closes.push(*handle);
+                self.pending_tcp_closes.push((*handle, None));
             }
             !disconnected
         });
@@ -679,10 +674,8 @@ where
             }
         }
 
+        stack.drain_tcp_closes(now, progress_made);
         if progress_made {
-            // See note in poll_device_io() about calling drain_tcp_closes() only when packets are
-            // sent/received.
-            stack.drain_tcp_closes();
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -754,6 +747,47 @@ mod connect_tests {
         stack.pump_waiters();
         assert!(stack.blocked_commands.is_empty());
         assert_eq!(stack.socket_set.iter().count(), 0);
+    }
+
+    #[test]
+    fn a_dropped_stream_releases_buffers_without_a_fin_reply() {
+        let mut stack = Netstack::new(
+            Config {
+                loopback: true,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        let listen = stack.process_tcp_listen(
+            tcp::listen::Command::Listen {
+                local_endpoint: ([127, 0, 0, 1], 443).into(),
+            },
+            None,
+        );
+        assert!(matches!(listen, Response::TcpListen(_)));
+        let reply = connect(&mut stack);
+        stack.poll_device_io(Instant::ZERO, &mut Loopback::new(Medium::Ip));
+        let Ok(Response::TcpStream(tcp::stream::Response::Connected { handle })) = reply.try_recv()
+        else {
+            panic!("connection not established");
+        };
+        stack.pump_waiters();
+        stack
+            .socket_set
+            .get_mut::<smoltcp::socket::tcp::Socket>(handle)
+            .close();
+        stack.pending_tcp_closes.push((handle, None));
+        stack.drain_tcp_closes(Instant::ZERO, false);
+        stack.drain_tcp_closes(Instant::from_secs(59), false);
+        assert_eq!(stack.pending_tcp_closes.len(), 1);
+        assert!(
+            stack
+                .poll_at(Instant::from_secs(59))
+                .is_some_and(|at| at <= Instant::from_secs(60))
+        );
+        stack.drain_tcp_closes(Instant::from_secs(60), false);
+        assert!(stack.pending_tcp_closes.is_empty());
+        assert!(!stack.socket_set.iter().any(|(id, _)| id == handle));
     }
 
     #[test]

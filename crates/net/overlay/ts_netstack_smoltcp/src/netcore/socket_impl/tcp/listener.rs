@@ -146,13 +146,13 @@ impl Netstack {
                             // socket in its queues.
                             tracing::trace!("half-open socket moved to LISTEN, aborting");
                             sock.abort();
-                            self.pending_tcp_closes.push(*half_open);
+                            self.pending_tcp_closes.push((*half_open, None));
                             false
                         }
                         _ => {
                             tracing::warn!("half-open socket in unexpected state, aborting");
                             sock.abort();
-                            self.pending_tcp_closes.push(*half_open);
+                            self.pending_tcp_closes.push((*half_open, None));
                             false
                         }
                     }
@@ -176,7 +176,7 @@ impl Netstack {
                     if !matches!(&state, tcp::State::Established | tcp::State::CloseWait) {
                         tracing::warn!(?state, "accept socket in unexpected state, aborting");
                         sock.abort();
-                        self.pending_tcp_closes.push(accept);
+                        self.pending_tcp_closes.push((accept, None));
                         continue;
                     }
 
@@ -208,7 +208,8 @@ impl Netstack {
 
                 sock.abort();
 
-                self.pending_tcp_closes.push(listener.current_socket_handle);
+                self.pending_tcp_closes
+                    .push((listener.current_socket_handle, None));
 
                 let accept_handles = listener
                     .half_open_queue
@@ -219,7 +220,7 @@ impl Netstack {
                     let sock = self.socket_set.get_mut::<tcp::Socket>(pending_accept);
                     sock.abort();
 
-                    self.pending_tcp_closes.push(pending_accept);
+                    self.pending_tcp_closes.push((pending_accept, None));
                 }
 
                 Response::Ok
@@ -274,7 +275,8 @@ impl Netstack {
                         listening_on = %listener.local_endpoint,
                         "partially-established listening socket reset or closed");
                     sock.abort();
-                    self.pending_tcp_closes.push(listener.current_socket_handle);
+                    self.pending_tcp_closes
+                        .push((listener.current_socket_handle, None));
                 }
             }
 

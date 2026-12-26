@@ -199,7 +199,7 @@ impl ControlDialer {
             .ok_or_else(|| Error::InvalidUrl(url.clone()))?;
 
         let conn = next.dial(host, port).await.map_err(|e| {
-            tracing::error!(error = %e, %url, %host, port, "dialing tcp");
+            tracing::debug!(error = %e, %host, port, "dialing tcp");
             Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
         })?;
 

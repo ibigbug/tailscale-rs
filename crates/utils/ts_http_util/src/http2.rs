@@ -3,6 +3,7 @@
 use std::{
     fmt::{Debug, Formatter},
     sync::Arc,
+    time::Duration,
 };
 
 use http::{Request, Response};
@@ -10,7 +11,7 @@ use hyper::{
     body::{Body, Incoming},
     client::conn::http2::SendRequest,
 };
-use hyper_util::rt::{TokioExecutor, tokio::WithHyperIo};
+use hyper_util::rt::{TokioExecutor, TokioTimer, tokio::WithHyperIo};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::Mutex,
@@ -49,7 +50,7 @@ where
             .send_request(req)
             .await
             .inspect_err(|e| {
-                tracing::error!(error = %e, "sending request");
+                tracing::debug!(error = %e, "sending request");
             })
             .map_err(Error::from)
     }
@@ -64,19 +65,24 @@ where
     B::Data: Send,
     B::Error: core::error::Error + Send + Sync + 'static,
 {
-    let (client, conn) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), WithHyperIo::new(io))
-            .await
-            .inspect_err(|e| {
-                tracing::error!(error = %e, "http2 handshake");
-            })
-            .map_err(Error::from)?;
+    let (client, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        // A silent map stream can survive a network change indefinitely.
+        // An active stream carrying server keepalives needs no extra ping.
+        .keep_alive_interval(Duration::from_secs(60))
+        .keep_alive_timeout(Duration::from_secs(10))
+        .handshake(WithHyperIo::new(io))
+        .await
+        .inspect_err(|e| {
+            tracing::error!(error = %e, "http2 handshake");
+        })
+        .map_err(Error::from)?;
 
     let mut tasks = JoinSet::new();
 
     tasks.spawn(async move {
         if let Err(e) = conn.await {
-            tracing::error!(?e, "error in http/2 connection; closing connection");
+            tracing::debug!(?e, "error in http/2 connection; closing connection");
         }
     });
 
@@ -131,5 +137,16 @@ mod tests {
 
         let resp = client.get(&url, []).await.unwrap();
         tracing::info!("{:?}", resp);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_connection_eventually_releases_a_pending_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (io, _silent_server) = tokio::io::duplex(8192);
+        let client = connect::<Empty<Bytes>>(io).await?;
+        let request = Request::get("https://localhost/").body(Empty::new())?;
+        let response = tokio::time::timeout(Duration::from_secs(90), client.send(request)).await?;
+        assert!(response.is_err());
+        Ok(())
     }
 }

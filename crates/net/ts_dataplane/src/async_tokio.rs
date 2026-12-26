@@ -351,11 +351,11 @@ impl DataPlane {
         }
 
         if let Some(to_peers) = to_peers {
-            write_to_underlay(&core, to_peers).await;
+            write_to_underlay(&mut core, to_peers);
         }
 
         if let Some(to_local) = to_local {
-            write_to_overlay(&core, to_local).await;
+            write_to_overlay(&mut core, to_local);
         }
     }
 
@@ -370,21 +370,27 @@ impl DataPlane {
     }
 }
 
-async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, Vec<PacketMut>>) {
+fn write_to_overlay(slf: &mut CoreState, packets: HashMap<OverlayTransportId, Vec<PacketMut>>) {
     for (id, packets) in packets {
         if let Some(queue) = slf.overlay_transports.get(&id) {
             tracing::trace!(overlay_id = ?id, n_packets = packets.len(), "overlay packets");
-            queue.send(packets).unwrap();
+            if queue.send(packets).is_err() {
+                slf.overlay_transports.remove(&id);
+                tracing::debug!(?id, "overlay closed before route update");
+            }
         }
     }
 }
 
-async fn write_to_underlay(slf: &CoreState, packets: underlay_router::outbound::Result) {
+fn write_to_underlay(slf: &mut CoreState, packets: underlay_router::outbound::Result) {
     for ((tid, endpoint), packets) in packets {
         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
 
-        if let Some(queue) = slf.underlay_transports.get(&tid) {
-            queue.send((endpoint, packets)).unwrap();
+        if let Some(queue) = slf.underlay_transports.get(&tid)
+            && queue.send((endpoint, packets)).is_err()
+        {
+            slf.underlay_transports.remove(&tid);
+            tracing::debug!(?tid, "underlay closed before route update");
         }
     }
 }
@@ -393,5 +399,34 @@ async fn option_sleep_until(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => core::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_removed_transport_does_not_take_down_other_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (plane, ..) = DataPlane::new(NodeKeyPair::random());
+        let (gone, old_rx, _) = plane.new_underlay_transport().await;
+        let (live, mut rx, _) = plane.new_underlay_transport().await;
+        let (removed, _, overlay_rx) = plane.new_overlay_transport().await;
+        drop((old_rx, overlay_rx));
+        let target = DynEndpoint::udp(([192, 0, 2, 1], 4242).into());
+        let mut core = plane.core_state.lock().await;
+        write_to_underlay(
+            &mut core,
+            HashMap::from([
+                ((gone, target.clone()), vec![]),
+                ((live, target.clone()), vec![]),
+            ]),
+        );
+        write_to_overlay(&mut core, HashMap::from([(removed, vec![])]));
+        assert_eq!(rx.try_recv()?.0, target);
+        assert!(!core.underlay_transports.contains_key(&gone));
+        assert!(!core.overlay_transports.contains_key(&removed));
+        Ok(())
     }
 }

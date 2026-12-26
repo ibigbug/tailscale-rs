@@ -26,13 +26,16 @@ type DefaultIo = ts_http_util::Upgraded;
 pub type DefaultClient = Client<DefaultIo>;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(2 * frame::KEEP_ALIVE as u64);
+const PROBE_AFTER: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct Reader<Io> {
     frames: FramedRead<ReadHalf<Io>, frame::Codec>,
     // Outbound activity can cancel recv_one. Only a complete inbound frame
     // (including a keepalive or ping) proves this connection is alive.
-    deadline: Instant,
+    last_frame: Instant,
+    probe: Option<Instant>,
 }
 
 /// Single-region DERP client.
@@ -129,7 +132,8 @@ where
         Ok(Self {
             read_conn: Mutex::new(Reader {
                 frames: fr,
-                deadline: Instant::now() + READ_TIMEOUT,
+                last_frame: Instant::now(),
+                probe: None,
             }),
             write_conn: Mutex::new(fw),
         })
@@ -137,6 +141,18 @@ where
 
     /// Send a message to a nodekey on the derp server.
     pub async fn send_one(&self, node_key: NodePublicKey, msg: &[u8]) -> Result<(), Error> {
+        // Only probe on demand. An idle home relay uses the normal keepalive
+        // deadline, while a busy one need not wait for two missed keepalives.
+        let probe = self.read_conn.try_lock().is_ok_and(|mut r| {
+            if r.probe.is_none() && r.last_frame.elapsed() >= PROBE_AFTER {
+                r.probe = Some(Instant::now());
+                return true;
+            }
+            false
+        });
+        if probe {
+            self.send_frame(&Ping { payload: [0; 8] }).await?;
+        }
         self.send_frame_with_extra(&frame::SendPacket { dest: node_key }, msg)
             .await
     }
@@ -181,13 +197,18 @@ where
         loop {
             let frame = {
                 let mut r = self.read_conn.lock().await;
-                let frame = timeout_at(r.deadline, r.frames.next())
+                let deadline = match r.probe {
+                    Some(start) => start + PROBE_TIMEOUT,
+                    None => r.last_frame + READ_TIMEOUT,
+                };
+                let frame = timeout_at(deadline, r.frames.next())
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DERP read stalled"))?
                     .ok_or_else(|| {
                         io::Error::new(io::ErrorKind::UnexpectedEof, "derp stream ended")
                     })??;
-                r.deadline = Instant::now() + READ_TIMEOUT;
+                r.last_frame = Instant::now();
+                r.probe = None;
                 frame
             };
             let frame = frame.get();
@@ -198,6 +219,9 @@ where
                 #[allow(deprecated)]
                 FrameType::KeepAlive => {
                     tracing::trace!("received KeepAlive frame");
+                }
+                FrameType::Pong => {
+                    tracing::trace!("DERP liveness confirmed");
                 }
                 FrameType::Ping => {
                     let Some((&ping, _)) = frame.as_type::<Ping>() else {
@@ -376,7 +400,8 @@ mod tests {
         Client {
             read_conn: Mutex::new(Reader {
                 frames: FramedRead::new(reader, frame::Codec),
-                deadline: Instant::now() + READ_TIMEOUT,
+                last_frame: Instant::now(),
+                probe: None,
             }),
             write_conn: Mutex::new(FramedWrite::new(writer, frame::Codec)),
         }
@@ -416,6 +441,29 @@ mod tests {
         let (_, payload) = client.recv_one().await?;
         assert_eq!(payload.as_ref(), b"hello");
         assert!(start.elapsed() >= READ_TIMEOUT * 2);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_traffic_probes_a_quiet_relay_without_refreshing_the_deadline()
+    -> Result<(), Error> {
+        let (io, remote) = duplex(4096);
+        let client = test_client(io);
+        let server = test_client(remote);
+        let key = NodeKeyPair::random().public;
+
+        tokio::time::sleep(PROBE_AFTER).await;
+        client.send_one(key, b"one").await?;
+        server.send_frame(&frame::Pong { payload: [0; 8] }).await?;
+        assert!(timeout(PROBE_TIMEOUT * 2, client.recv_one()).await.is_err());
+
+        let start = Instant::now();
+        client.send_one(key, b"two").await?;
+        tokio::time::sleep(PROBE_TIMEOUT / 2).await;
+        client.send_one(key, b"three").await?;
+        assert!(matches!(client.recv_one().await,
+            Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(start.elapsed(), PROBE_TIMEOUT);
         Ok(())
     }
 

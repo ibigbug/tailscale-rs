@@ -329,6 +329,12 @@ impl Message<Arc<PeerState>> for DataplaneActor {
             let wg = &mut dp.wireguard;
             let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
 
+            // Re-enrollment can assign a new ID to the same node in
+            // a single map update. Release its old entry first.
+            for delete in &msg.deletions {
+                wg.remove_peer(ts_tunnel::PeerId(delete.0));
+            }
+
             for &upsert in &msg.upserts {
                 peers.with(&upsert, |node| {
                     wg.upsert_peer(ts_tunnel::PeerConfig::new(
@@ -337,10 +343,6 @@ impl Message<Arc<PeerState>> for DataplaneActor {
                         [0u8; 32],
                     ));
                 });
-            }
-
-            for delete in &msg.deletions {
-                wg.remove_peer(ts_tunnel::PeerId(delete.0));
             }
         }
 

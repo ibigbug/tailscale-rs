@@ -342,13 +342,18 @@ impl Endpoint {
     /// Insert a peer if it doesn't exist, otherwise update the peer with the given `cfg.id`
     /// with the given config.
     ///
-    /// Returns the old [`PeerConfig`] if there was one.
-    ///
-    /// # Panics
-    ///
-    /// If the [`NodePublicKey`] in the new [`PeerConfig`] collides with an existing key
-    /// for a different [`PeerId`].
+    /// Returns the old [`PeerConfig`] if it was replaced. A conflicting
+    /// update naming a key already assigned to another peer is ignored.
     pub fn upsert_peer(&mut self, mut cfg: PeerConfig) -> Option<PeerConfig> {
+        if self
+            .state
+            .ids
+            .get_by_nodekey(&cfg.key)
+            .is_some_and(|id| id != cfg.id)
+        {
+            tracing::warn!("ignoring duplicate peer in network map");
+            return None;
+        }
         match self.peers.get_mut(&cfg.id) {
             Some(peer) => {
                 if peer.config.key != cfg.key {
@@ -360,10 +365,7 @@ impl Endpoint {
                 Some(cfg)
             }
             None => {
-                if !self.state.ids.add_peer(cfg.id, &cfg.key) {
-                    panic!("nodekey collision");
-                }
-
+                self.state.ids.add_peer(cfg.id, &cfg.key);
                 self.peers.insert(cfg.id, Peer::from(cfg));
                 None
             }
@@ -604,6 +606,28 @@ mod tests {
         messages::{HandshakeInitiation, TransportDataHeader},
         session::SESSION_LIFETIME,
     };
+
+    #[test]
+    fn re_registered_peer_keeps_one_owner() {
+        let mut local = Endpoint::new(NodeKeyPair::random());
+        let remote = NodeKeyPair::random().public;
+        let other = NodeKeyPair::random().public;
+        let cfg = |id, key| PeerConfig::new(PeerId(id), key, [0; 32]);
+
+        local.upsert_peer(cfg(1, remote));
+        local.upsert_peer(cfg(2, remote));
+        assert!(!local.remove_peer(PeerId(2)));
+        local.upsert_peer(cfg(2, other));
+        local.upsert_peer(cfg(2, remote));
+        assert_eq!(local.state.ids.get_by_nodekey(&other), Some(PeerId(2)));
+        assert_eq!(local.state.ids.get_by_nodekey(&remote), Some(PeerId(1)));
+
+        assert!(local.remove_peer(PeerId(1)));
+        local.upsert_peer(cfg(3, remote));
+        assert_eq!(local.state.ids.get_by_nodekey(&remote), Some(PeerId(3)));
+        assert!(local.remove_peer(PeerId(2)));
+        assert!(local.remove_peer(PeerId(3)));
+    }
 
     /// Matches different shapes of packets.
     #[derive(Clone)]

@@ -1,10 +1,6 @@
 mod uniderp;
 
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use kameo::{
     actor::{ActorRef, Spawn, WeakActorRef},
@@ -35,7 +31,7 @@ use crate::{
 pub struct Multiderp {
     region_map: HashMap<RegionId, UnderlayTransportId>,
     env: Env,
-    debounce_state: DebounceState,
+    publish_enqueued: bool,
 }
 
 impl kameo::Actor for Multiderp {
@@ -50,7 +46,7 @@ impl kameo::Actor for Multiderp {
         Ok(Self {
             env,
             region_map: Default::default(),
-            debounce_state: Default::default(),
+            publish_enqueued: false,
         })
     }
 
@@ -79,15 +75,14 @@ impl Multiderp {
 
     #[tracing::instrument(skip_all, fields(region_id = %id))]
     async fn ensure_region(&self, slf: &ActorRef<Self>, id: RegionId, region: DerpRegion) {
-        if self
+        let Ok(None) = self
             .env
             .lookup_opt::<Uniderp>(Some(Uniderp::name(id)))
             .await
-            .unwrap()
-            .is_some()
-        {
+        else {
+            // The region already exists, or the registry is shutting down.
             return;
-        }
+        };
 
         tracing::trace!("spawn new uniderp");
         Uniderp::supervise(
@@ -110,11 +105,12 @@ impl Multiderp {
     async fn debounce_map_publish(&mut self, slf: &ActorRef<Self>) {
         const DEBOUNCE_DUR: Duration = Duration::from_millis(25);
 
-        if self.debounce_state.publish_enqueued {
+        if self.publish_enqueued {
             return;
         }
 
-        self.env
+        self.publish_enqueued = self
+            .env
             .scheduler
             .ask(SetTimeout::new(
                 slf.downgrade(),
@@ -122,18 +118,20 @@ impl Multiderp {
                 DebouncedPublish,
             ))
             .await
-            .unwrap();
-
-        self.debounce_state.publish_enqueued = true;
+            .is_ok();
+        if !self.publish_enqueued {
+            self.do_map_publish().await;
+        }
     }
 
     async fn do_map_publish(&mut self) {
-        self.env
+        if let Err(error) = self
+            .env
             .publish(DerpTransportMap(Arc::new(self.region_map.clone())))
             .await
-            .unwrap();
-
-        self.debounce_state.last_publish = Some(Instant::now());
+        {
+            tracing::debug!(%error, "DERP map receiver unavailable");
+        }
     }
 }
 
@@ -194,15 +192,6 @@ impl Message<SetRegionTransportId> for Multiderp {
     }
 }
 
-#[derive(Default)]
-struct DebounceState {
-    /// The last time a message was published.
-    last_publish: Option<Instant>,
-
-    /// Whether there is a publish timer currently enqueued.
-    publish_enqueued: bool,
-}
-
 #[derive(Copy, Clone, Debug)]
 struct DebouncedPublish;
 
@@ -211,7 +200,7 @@ impl Message<DebouncedPublish> for Multiderp {
 
     async fn handle(&mut self, _: DebouncedPublish, _: &mut Context<Self, Self::Reply>) {
         self.do_map_publish().await;
-        self.debounce_state.publish_enqueued = false;
+        self.publish_enqueued = false;
     }
 }
 
@@ -256,8 +245,7 @@ impl Message<SendDisco> for Multiderp {
                 },
                 true,
             )
-            .await
-            .unwrap();
+            .await;
 
         tracing::trace!(?sent, %nodekey, ?derp_region, "disco send result");
     }

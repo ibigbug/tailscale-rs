@@ -210,6 +210,7 @@ impl ControlSession {
     async fn run(mut self) {
         let mut delay = Duration::from_secs(1);
         loop {
+            let dialing_from = self.endpoints.borrow_and_update().clone();
             let mut established = None;
             let Err(error) = self.connect(&mut established).await else {
                 return;
@@ -227,7 +228,11 @@ impl ControlSession {
             }
             // A local network change can restore connectivity before the
             // retry timer. Latency-only updates must not bypass the backoff.
-            let before = self.endpoints.borrow_and_update().clone();
+            let before = if established.is_some() {
+                self.endpoints.borrow_and_update().clone()
+            } else {
+                dialing_from
+            };
             tokio::select! {
                 _ = sleep(delay) => delay = (delay * 2).min(Duration::from_secs(30)),
                 changed = self.endpoints.wait_for(|ep| *ep != before) => {
@@ -258,6 +263,7 @@ impl ControlSession {
         // enrollment key once, without resending it on every map reconnect.
         let mut enroll = !self.registered;
         let mut followup = None;
+        let mut login_url = None;
         loop {
             let interactive = followup.is_some();
             let register = ts_control::register(
@@ -286,9 +292,20 @@ impl ControlSession {
             };
             let auth = match result {
                 Ok(()) => AuthResponse::Authorized,
-                Err(RegistrationError::MachineNotAuthorized(_))
+                Err(RegistrationError::ApprovalPending) => {
+                    if owner.tell(AwaitingApproval).await.is_err() {
+                        return Ok(());
+                    }
+                    drop(owner);
+                    enroll = false;
+                    followup = None;
+                    sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+                Err(RegistrationError::MachineNotAuthorized(url))
                     if !enroll && !interactive && self.params.auth_key.is_some() =>
                 {
+                    login_url = url;
                     enroll = true;
                     followup = None;
                     continue;
@@ -296,7 +313,10 @@ impl ControlSession {
                 Err(RegistrationError::MachineNotAuthorized(Some(url))) => {
                     AuthResponse::InteractiveAuthRequired(url)
                 }
-                Err(RegistrationError::MachineNotAuthorized(None)) => AuthResponse::KeyRejected,
+                Err(RegistrationError::MachineNotAuthorized(None)) => login_url.take().map_or(
+                    AuthResponse::KeyRejected,
+                    AuthResponse::InteractiveAuthRequired,
+                ),
                 Err(e) => return Err(ControlError::from(e).into()),
             };
             if owner.tell(auth.clone()).await.is_err() {
@@ -308,7 +328,10 @@ impl ControlSession {
                     break;
                 }
                 AuthResponse::KeyRejected => return Ok(()),
-                AuthResponse::InteractiveAuthRequired(url) => followup = Some(url),
+                AuthResponse::InteractiveAuthRequired(url) => {
+                    enroll = false;
+                    followup = Some(url);
+                }
             }
         }
         let updates = map_stream(self.map_request(true, &conn).await?);
@@ -388,6 +411,16 @@ impl ControlSession {
             .await
             .map_err(|_| ControlError::NetworkError(Operation::MapRequest))?
             .map_err(ControlError::from)
+    }
+}
+
+struct AwaitingApproval;
+
+impl Message<AwaitingApproval> for ControlRunner {
+    type Reply = ();
+    async fn handle(&mut self, _: AwaitingApproval, _: &mut Context<Self, Self::Reply>) {
+        self.auth = None;
+        self.self_node = None;
     }
 }
 

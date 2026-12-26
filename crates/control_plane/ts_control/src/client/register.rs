@@ -18,6 +18,10 @@ pub enum RegistrationError {
     #[error("machine was not authorized by control to join tailnet")]
     MachineNotAuthorized(Option<Url>),
 
+    /// Control has not rejected the node, but approval is not complete yet.
+    #[error("waiting for machine approval")]
+    ApprovalPending,
+
     /// A network error occurred. Retrying later may resolve the problem.
     #[error("Network error")]
     NetworkError,
@@ -85,10 +89,12 @@ impl From<RegistrationError> for crate::Error {
             RegistrationError::MachineNotAuthorized(Some(u)) => {
                 crate::Error::MachineNotAuthorized(u)
             }
-            RegistrationError::MachineNotAuthorized(None) => crate::Error::Internal(
-                crate::InternalErrorKind::MachineAuthorization,
-                crate::Operation::Registration,
-            ),
+            RegistrationError::ApprovalPending | RegistrationError::MachineNotAuthorized(None) => {
+                crate::Error::Internal(
+                    crate::InternalErrorKind::MachineAuthorization,
+                    crate::Operation::Registration,
+                )
+            }
             RegistrationError::Internal(k) => {
                 crate::Error::Internal(k.into(), crate::Operation::Registration)
             }
@@ -188,15 +194,44 @@ pub async fn register(
 
     let register_resp: RegisterResponse = serde_json::from_str(body)?;
 
-    if !register_resp.machine_authorized {
-        if !register_resp.auth_url.is_empty() {
-            Err(RegistrationError::MachineNotAuthorized(Some(
-                register_resp.auth_url.parse()?,
-            )))
-        } else {
+    authorization(
+        register_resp.machine_authorized,
+        register_resp.auth_url,
+        !register_resp.error.is_empty() || register_resp.node_key_expired,
+    )
+}
+
+fn authorization(authorized: bool, url: &str, rejected: bool) -> Result<(), RegistrationError> {
+    if rejected {
+        return Err(RegistrationError::MachineNotAuthorized(None));
+    }
+    if authorized {
+        return Ok(());
+    }
+    if !url.is_empty() {
+        return Err(RegistrationError::MachineNotAuthorized(Some(url.parse()?)));
+    }
+    Err(RegistrationError::ApprovalPending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_approval_is_distinct_from_rejection() {
+        assert_eq!(
+            authorization(false, "", false),
+            Err(RegistrationError::ApprovalPending)
+        );
+        assert_eq!(
+            authorization(true, "", true),
             Err(RegistrationError::MachineNotAuthorized(None))
-        }
-    } else {
-        Ok(())
+        );
+        assert!(matches!(
+            authorization(false, "https://example.test/", false),
+            Err(RegistrationError::MachineNotAuthorized(Some(_)))
+        ));
+        assert!(authorization(true, "", false).is_ok());
     }
 }

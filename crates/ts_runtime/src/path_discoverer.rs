@@ -146,6 +146,7 @@ impl Message<PeerBestPath> for PathDiscoverer {
             return;
         }
 
+        let direct = ep.is_some();
         let changed = match ep {
             Some(ep) => {
                 let ret = self.best_paths.insert(peer, ep.clone());
@@ -158,6 +159,7 @@ impl Message<PeerBestPath> for PathDiscoverer {
             return;
         }
 
+        tracing::debug!(direct, "peer path changed");
         self.publish_best_paths().await;
     }
 }
@@ -210,10 +212,6 @@ struct PeerPd {
     /// It is expected that we may get incoming pong traffic from endpoints not in this map, e.g.
     /// from timed out probes.
     tx_lookup: HashMap<TxId, DynEndpoint>,
-    /// Last direct path published for this peer. No reply in the next round
-    /// withdraws it so the route updater can fall back to DERP.
-    best_path: Option<(UnderlayTransportId, DynEndpoint)>,
-
     this_node_endpoints: Arc<[ts_control::Endpoint]>,
 
     /// Peer's endpoints learned from control which can be used for disco coordination, i.e. which
@@ -249,7 +247,6 @@ impl PeerPd {
             env,
             peer_id,
             started_probing: false,
-            best_path: None,
             this_node_endpoints: Default::default(),
             disco_key: Default::default(),
             tx_lookup: Default::default(),
@@ -282,19 +279,17 @@ impl PeerPd {
             .min_by_key(|(latency, ..)| *latency)
             .map(|(_, transport, ep)| (transport, ep));
 
-        if self.best_path != best {
-            tracing::debug!(direct = best.is_some(), "peer path changed");
-            match self
-                .env
-                .publish_noretain(PeerBestPath {
-                    peer: self.peer_id,
-                    ep: best.clone(),
-                })
-                .await
-            {
-                Ok(()) => self.best_path = best,
-                Err(error) => tracing::warn!(%error, "publishing peer path"),
-            }
+        // The parent owns the last route, including across a PeerPd restart.
+        // A round without a reply withdraws a stale route and allows DERP.
+        if let Err(error) = self
+            .env
+            .publish_noretain(PeerBestPath {
+                peer: self.peer_id,
+                ep: best,
+            })
+            .await
+        {
+            tracing::warn!(%error, "publishing peer path");
         }
 
         self.started_probing = ready;
@@ -598,9 +593,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn missing_replies_withdraw_the_path_and_probing_can_recover() {
+    async fn missing_replies_withdraw_the_path_and_probing_can_recover()
+    -> Result<(), Box<dyn std::error::Error>> {
         let env = Env::new(ts_keys::NodeState::generate());
-        let mut peer = PeerPd::new(env, PeerId(1));
+        let discoverer = PathDiscoverer::spawn(env.clone());
+        let active: ActivePeers = Arc::new([PeerId(1)].into());
+        discoverer.ask(active).await?;
+        let path = async || {
+            // Let the bus deliver the completed round and publish its result.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let paths = env.bus.ask(GetRetained::<BestPaths>::default()).await?;
+            Ok::<_, Box<dyn std::error::Error>>(paths.and_then(|p| p.0.get(&PeerId(1)).cloned()))
+        };
+        let mut peer = PeerPd::new(env.clone(), PeerId(1));
         let remote = ts_keys::NodeState::generate();
         peer.disco_key = Some(remote.disco_keys.public);
         peer.coord_endpoints_ctrl
@@ -617,21 +622,23 @@ mod tests {
         peer.current_probes.insert(endpoint(1), good(10));
         peer.current_probes.insert(endpoint(2), good(20));
         peer.start_probes().await;
-        assert_eq!(peer.best_path, Some((UnderlayTransportId(1), endpoint(1))));
+        assert_eq!(path().await?, Some((UnderlayTransportId(1), endpoint(1))));
         peer.current_probes.insert(endpoint(2), good(20));
         peer.start_probes().await;
-        assert_eq!(peer.best_path, Some((UnderlayTransportId(1), endpoint(2))));
+        assert_eq!(path().await?, Some((UnderlayTransportId(1), endpoint(2))));
         peer.start_probes().await;
-        assert!(peer.best_path.is_none());
+        assert!(path().await?.is_none());
         peer.current_probes.insert(endpoint(1), good(10));
         peer.start_probes().await;
-        assert!(peer.best_path.is_some());
+        assert!(path().await?.is_some());
 
         peer.this_node_endpoints = Arc::default();
         peer.current_probes.insert(endpoint(1), good(10));
         peer.start_probes().await;
-        assert!(peer.best_path.is_none());
+        assert!(path().await?.is_none());
         assert!(!peer.started_probing);
+        discoverer.stop_gracefully().await?;
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

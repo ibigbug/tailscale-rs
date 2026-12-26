@@ -63,11 +63,20 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for DerpLatencyMeasur
         tracing::trace!(?latencies, "measurement complete");
 
         let mut txn = self.env.kv_store().begin_transaction(KV_OWNER);
-        txn.DerpLatency.clear();
+        if latencies.is_empty() {
+            // A failed measurement during a network transition must not drop
+            // a usable home relay, but removed regions cannot stay preferred.
+            txn.DerpLatency
+                .retain(|id, _| derp_map.get(id).is_some_and(|r| !r.info.no_measure_no_home));
+        } else {
+            txn.DerpLatency.clear();
+        }
         for result in latencies {
             txn.DerpLatency
                 .insert(result.id, result.latency.as_secs_f64());
         }
-        txn.commit().unwrap();
+        if let Err(error) = txn.commit() {
+            tracing::warn!(?error, "storing DERP measurements");
+        }
     }
 }

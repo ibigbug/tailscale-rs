@@ -25,6 +25,7 @@ use std::{
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use bytes::BytesMut;
@@ -65,7 +66,7 @@ pub struct DirectActor {
 #[derive(Clone, Debug)]
 pub struct NewEndpoints(pub Arc<[Endpoint]>);
 
-struct UdpRx(io::Result<HashMap<SocketAddr, Vec<PacketMut>>>);
+struct UdpRx(HashMap<SocketAddr, Vec<PacketMut>>);
 struct UdpTx(ToUnderlay);
 
 impl DirectActor {
@@ -96,22 +97,21 @@ impl DirectActor {
 
 impl kameo::Actor for DirectActor {
     type Args = Env;
-    type Error = crate::Error;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
 
     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+        let sock4 = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
         let (id, rx, tx) = env
             .ask::<DataplaneActor, _>(None, crate::dataplane::NewUnderlayTransport, true)
             .await?;
 
-        let sock4 = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        let sock4 = Arc::new(sock4);
-        tracing::debug!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
+        tracing::debug!(transport_id = ?id, local_addr = ?sock4.local_addr(), "direct udp4 socket bound");
 
         slf.attach_stream(udp_rx(sock4.clone()).boxed(), (), ());
 
         let sock6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
         if let Some(sock6) = sock6.as_ref() {
-            tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
+            tracing::debug!(transport_id = ?id, local_addr = ?sock6.local_addr(), "direct udp6 socket bound");
             slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ());
         } else {
             tracing::debug!("could not bind ipv6 direct");
@@ -163,33 +163,37 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
     // Receive buffer continuously reused for incoming packets.
     let buf = vec![0u8; REQUIRED_CAPACITY];
 
-    futures_util::stream::try_unfold((sock, buf), async |(sock, mut buf)| {
-        let mut v = vec![];
-
-        // Batch receive: wait until any packets are available from the socket, then try
-        // to read as many as possible until we exhaust the underlying buffer and see a wouldblock.
-        {
-            let sock = sock.borrow();
-            sock.readable().await?;
-
-            loop {
-                let (n, who) = match sock.try_recv_from(&mut buf) {
-                    Ok((n, who)) => (n, who),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        break;
+    // A try_unfold stream terminates on the first error, including transient
+    // network changes. Keep this socket (and its advertised port) alive.
+    futures_util::stream::unfold((sock, buf), async |(sock, mut buf)| {
+        let mut delay = Duration::from_millis(100);
+        loop {
+            match recv_batch(sock.borrow(), &mut buf).await {
+                Ok(batch) => return Some((batch, (sock, buf))),
+                Err(error) => {
+                    if delay == Duration::from_millis(100) {
+                        tracing::warn!(%error, "direct UDP receive failed, retrying");
                     }
-                    Err(e) => return Err(e),
-                };
-
-                v.push((who, PacketMut::from(&buf[..n])));
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(5));
+                }
             }
-        };
-
-        tracing::trace!(n_pkts = v.len(), "udp rx batch");
-
-        Ok(Some((v.into_iter().into_group_map(), (sock, buf))))
+        }
     })
-    .map(UdpRx)
+}
+
+async fn recv_batch(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<UdpRx> {
+    let mut batch = Vec::new();
+    sock.readable().await?;
+    loop {
+        match sock.try_recv_from(buf) {
+            Ok((n, who)) => batch.push((who, PacketMut::from(&buf[..n]))),
+            Err(e) if e.kind() == ErrorKind::WouldBlock || !batch.is_empty() => break,
+            Err(e) => return Err(e),
+        }
+    }
+    tracing::trace!(n_pkts = batch.len(), "udp rx batch");
+    Ok(UdpRx(batch.into_iter().into_group_map()))
 }
 
 impl Message<SendDisco> for DirectActor {
@@ -266,7 +270,8 @@ impl Message<Arc<netmon::State>> for DirectActor {
 
             let Some(port) = self
                 .sock(ip.is_ipv4())
-                .map(|x| x.local_addr().unwrap().port())
+                .and_then(|x| x.local_addr().ok())
+                .map(|addr| addr.port())
             else {
                 continue;
             };
@@ -304,7 +309,9 @@ impl Message<Arc<netmon::State>> for DirectActor {
             self.reachable.insert(addr, ());
         }
 
-        self.publish_endpoints().await.unwrap()
+        if let Err(error) = self.publish_endpoints().await {
+            tracing::debug!(%error, "publishing local endpoints");
+        }
     }
 }
 
@@ -313,7 +320,9 @@ impl Message<StunAddress> for DirectActor {
 
     async fn handle(&mut self, msg: StunAddress, _ctx: &mut Context<Self, Self::Reply>) {
         self.stun_addr = Some(msg.addr);
-        self.publish_endpoints().await.unwrap()
+        if let Err(error) = self.publish_endpoints().await {
+            tracing::debug!(%error, "publishing local endpoints");
+        }
     }
 }
 
@@ -365,38 +374,19 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
     async fn handle(
         &mut self,
         msg: StreamMessage<UdpRx, (), ()>,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) {
-        let msg = match msg {
-            StreamMessage::Next(msg) => msg.0,
-            StreamMessage::Finished(_) => {
-                tracing::warn!("udp rx stream shut down, closing");
+        let StreamMessage::Next(UdpRx(batch)) = msg else {
+            return;
+        };
+        for (ep, packets) in batch {
+            if self
+                .tx
+                .send((self.transport_id, DynEndpoint::udp(ep), packets))
+                .is_err()
+            {
+                ctx.stop();
                 return;
-            }
-            _ => return,
-        };
-
-        const ACCEPTABLE_ERR: &[io::ErrorKind] = {
-            use io::ErrorKind::*;
-            &[NetworkDown, NetworkUnreachable, HostUnreachable, TimedOut]
-        };
-
-        match msg {
-            Ok(mp) => {
-                for (ep, pkts) in mp {
-                    tracing::trace!(who = %ep, n_pkts = pkts.len(), "udp rx batch (by sender)");
-
-                    self.tx
-                        .send((self.transport_id, DynEndpoint::udp(ep), pkts))
-                        .unwrap();
-                }
-            }
-            Err(e) if ACCEPTABLE_ERR.contains(&e.kind()) => {
-                tracing::error!(error = %e, "udp receive error");
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "unrecoverable error, die");
-                panic!()
             }
         }
     }

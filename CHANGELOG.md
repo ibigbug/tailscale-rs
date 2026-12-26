@@ -18,6 +18,11 @@ an upstream release and are not officially supported by Tailscale.
 - Fixed (ts_runtime, ts_derp, ts_tunnel, network recovery trial): lost paths are detected sooner. A
   stalled TCP dial rechecks the direct path, outgoing traffic probes a silent relay, and a peer that
   stays silent after data gets a new handshake. Empty keepalives are no longer acknowledged.
+- Fixed (ts_derp, network recovery trial): a device that only receives now notices a dead relay
+  sooner. If the relay goes silent for 3 seconds after delivering peer data, it is probed once. Idle
+  connections send no extra traffic.
+- Fixed (ts_tls_util, network recovery trial): HTTPS control URLs with an IPv6 literal host, such as
+  `https://[fd00::2]/`, are now accepted.
 - Fixed (ts_netstack_smoltcp, network recovery trial): a dropped TCP stream is no longer cut off
   after 60 seconds while the peer is still acknowledging buffered data. Without progress, it is
   still released.

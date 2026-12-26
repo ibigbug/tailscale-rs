@@ -6,7 +6,7 @@ use futures::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
     sync::Mutex,
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 use tokio_util::codec::{FramedRead, FramedWrite};
 use ts_http_util::Client as _;
@@ -30,6 +30,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(2 * frame::KEEP_ALIVE as u64)
 // 7s and 15s retransmissions. Idle relays still send no probes.
 const PROBE_AFTER: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+// A passive receiver sends nothing that would trigger the probe above. Check
+// the relay once when peer data stops, early enough that this plus PROBE_TIMEOUT
+// and a reconnect still beats the peer's 7s retransmission.
+const DATA_PROBE_AFTER: Duration = Duration::from_secs(3);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct Reader<Io> {
@@ -38,6 +42,9 @@ struct Reader<Io> {
     // (including a keepalive or ping) proves this connection is alive.
     last_frame: Instant,
     probe: Option<Instant>,
+    // Peer data arrived and recv_one has not yet sent its one follow-up ping.
+    // Only RecvPacket sets this, so control frames cannot keep probes going.
+    data_unchecked: bool,
 }
 
 /// Single-region DERP client.
@@ -136,6 +143,7 @@ where
                 frames: fr,
                 last_frame: Instant::now(),
                 probe: None,
+                data_unchecked: false,
             }),
             write_conn: Mutex::new(fw),
         })
@@ -203,14 +211,33 @@ where
                     Some(start) => start + PROBE_TIMEOUT,
                     None => r.last_frame + READ_TIMEOUT,
                 };
-                let frame = timeout_at(deadline, r.frames.next())
-                    .await
+                let check_data = r.data_unchecked && r.probe.is_none();
+                let probe_at = r.last_frame + DATA_PROBE_AFTER;
+                let next = tokio::select! {
+                    biased;
+                    next = timeout_at(deadline, r.frames.next()) => next,
+                    // Keep reading while the ping is written, so a slow write
+                    // cannot hold up inbound data. The state changes only once
+                    // the ping is out: if this is cancelled first, the next
+                    // recv_one or send_one probes instead.
+                    sent = async {
+                        sleep_until(probe_at).await;
+                        self.send_frame(&Ping { payload: [0; 8] }).await
+                    }, if check_data => {
+                        sent?;
+                        r.probe = Some(Instant::now());
+                        r.data_unchecked = false;
+                        continue;
+                    }
+                };
+                let frame = next
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DERP read stalled"))?
                     .ok_or_else(|| {
                         io::Error::new(io::ErrorKind::UnexpectedEof, "derp stream ended")
                     })??;
                 r.last_frame = Instant::now();
                 r.probe = None;
+                r.data_unchecked |= frame.get().header.typ == FrameType::RecvPacket;
                 frame
             };
             let frame = frame.get();
@@ -404,9 +431,149 @@ mod tests {
                 frames: FramedRead::new(reader, frame::Codec),
                 last_frame: Instant::now(),
                 probe: None,
+                data_unchecked: false,
             }),
             write_conn: Mutex::new(FramedWrite::new(writer, frame::Codec)),
         }
+    }
+
+    async fn send_data(server: &Client<DuplexStream>) -> Result<(), Error> {
+        let src = NodeKeyPair::random().public;
+        server
+            .send_frame_with_extra(&frame::RecvPacket { src }, b"data")
+            .await
+    }
+
+    /// Close `client` and list every frame it sent that `server` has not read.
+    async fn sent_frames(
+        client: Client<DuplexStream>,
+        server: &Client<DuplexStream>,
+    ) -> Result<Vec<FrameType>, Error> {
+        drop(client);
+        let mut reader = server.read_conn.lock().await;
+        let mut types = Vec::new();
+        while let Some(frame) = reader.frames.next().await {
+            types.push(frame?.get().header.typ);
+        }
+        Ok(types)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_passive_receiver_detects_a_dead_relay_despite_cancelled_reads() -> Result<(), Error>
+    {
+        let (io, remote) = duplex(4096);
+        let client = test_client(io);
+        let server = test_client(remote);
+        send_data(&server).await?;
+        client.recv_one().await?;
+
+        let start = Instant::now();
+        let result = loop {
+            // Cancel reads both before and after the ping goes out.
+            if let Ok(result) = timeout(Duration::from_millis(700), client.recv_one()).await {
+                break result;
+            }
+        };
+        assert!(matches!(result,
+            Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(start.elapsed(), DATA_PROBE_AFTER + PROBE_TIMEOUT);
+        // Leave room for the longest quick-reconnect delay, even if the peer
+        // sent its SYN immediately after the last delivered packet.
+        assert!(start.elapsed() + Duration::from_millis(300) < Duration::from_secs(7));
+        assert_eq!(sent_frames(client, &server).await?, [FrameType::Ping]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_concurrent_send_neither_blocks_nor_postpones_the_data_probe() -> Result<(), Error> {
+        let (io, remote) = duplex(4096);
+        let client = test_client(io);
+        let server = test_client(remote);
+        send_data(&server).await?;
+        client.recv_one().await?;
+
+        let start = Instant::now();
+        let (received, sent) = tokio::join!(client.recv_one(), async {
+            tokio::time::sleep(DATA_PROBE_AFTER / 2).await;
+            client.send_one(NodeKeyPair::random().public, b"data").await
+        });
+        sent?;
+        assert!(matches!(received,
+            Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(start.elapsed(), DATA_PROBE_AFTER + PROBE_TIMEOUT);
+        assert_eq!(
+            sent_frames(client, &server).await?,
+            [FrameType::SendPacket, FrameType::Ping]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(deprecated)]
+    async fn an_answered_data_probe_returns_to_the_idle_deadline() -> Result<(), Error> {
+        let (io, remote) = duplex(4096);
+        let client = test_client(io);
+        let server = test_client(remote);
+        send_data(&server).await?;
+        client.recv_one().await?;
+
+        let answer_after = DATA_PROBE_AFTER + PROBE_TIMEOUT / 2;
+        assert!(timeout(answer_after, client.recv_one()).await.is_err());
+        server.send_frame(&frame::Pong { payload: [0; 8] }).await?;
+        assert!(timeout(READ_TIMEOUT / 2, client.recv_one()).await.is_err());
+
+        server.send_frame(&frame::KeepAlive).await?;
+        let start = Instant::now();
+        assert!(matches!(client.recv_one().await,
+            Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(start.elapsed(), READ_TIMEOUT);
+        assert_eq!(sent_frames(client, &server).await?, [FrameType::Ping]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(deprecated)]
+    async fn a_connection_without_data_sends_no_probes() -> Result<(), Error> {
+        let (io, remote) = duplex(4096);
+        let client = test_client(io);
+        let server = test_client(remote);
+        for _ in 0..3 {
+            server.send_frame(&frame::KeepAlive).await?;
+            server.send_frame(&frame::Pong { payload: [0; 8] }).await?;
+            assert!(timeout(READ_TIMEOUT / 2, client.recv_one()).await.is_err());
+        }
+        assert!(sent_frames(client, &server).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_data_probe_keeps_reading_and_expires() -> Result<(), Error> {
+        // Too small for a ping, which stalls because the server never reads.
+        let (io, remote) = duplex(8);
+        let client = test_client(io);
+        let server = test_client(remote);
+        let (sent, received) = tokio::join!(send_data(&server), client.recv_one());
+        sent?;
+        received?;
+
+        let start = Instant::now();
+        let data_at = DATA_PROBE_AFTER + PROBE_TIMEOUT / 2;
+        let (sent, received) = tokio::join!(
+            async {
+                tokio::time::sleep(data_at).await;
+                send_data(&server).await
+            },
+            client.recv_one()
+        );
+        sent?;
+        received?;
+        assert_eq!(start.elapsed(), data_at);
+
+        let start = Instant::now();
+        assert!(matches!(client.recv_one().await,
+            Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(start.elapsed(), DATA_PROBE_AFTER + WRITE_TIMEOUT);
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

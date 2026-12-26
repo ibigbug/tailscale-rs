@@ -36,6 +36,7 @@ use kameo::{
 use kameo_actors::scheduler::SetInterval;
 use smol_str::SmolStr;
 use tokio::time::MissedTickBehavior;
+use tokio_util::task::AbortOnDropHandle;
 use ts_dataplane::async_tokio::ActivePeers;
 use ts_disco_protocol::{CallMeMaybe, Ping, Pong};
 use ts_keys::DiscoPublicKey;
@@ -173,7 +174,13 @@ const SEEN_ENDPOINTS_TIMEOUT: Duration = Duration::from_millis(30_000);
 
 enum ProbeState {
     /// This probe is in-flight with the given transaction id. It was sent at `sent`.
-    InFlight { transaction: TxId, sent: Instant },
+    InFlight {
+        transaction: TxId,
+        sent: Instant,
+        // Only the selected path gets an early deadline. Receiving the pong
+        // replaces this state and cancels the timer without another wakeup.
+        deadline: Option<AbortOnDropHandle<()>>,
+    },
     /// This probe succeeded, measuring the indicated `latency`.
     Success {
         /// The round-trip latency measured by this probe.
@@ -262,41 +269,41 @@ impl PeerPd {
         smol_str::format_smolstr!("peerpd_{}", peer_id.0)
     }
 
-    async fn start_probes(&mut self) {
-        self.tx_lookup.clear();
-        let ready = self.disco_key.is_some()
-            && !self.coord_endpoints_ctrl.is_empty()
-            && !self.this_node_endpoints.is_empty();
-        let best = self
-            .current_probes
-            .drain()
+    fn best_path(&self) -> Option<(UnderlayTransportId, DynEndpoint)> {
+        self.current_probes
+            .iter()
             .filter_map(|(ep, state)| match state {
-                ProbeState::Success { latency, transport } if ready => {
-                    Some((latency, transport, ep))
-                }
+                ProbeState::Success { latency, transport } => Some((latency, transport, ep)),
                 _ => None,
             })
             .min_by_key(|(latency, ..)| *latency)
-            .map(|(_, transport, ep)| (transport, ep));
+            .map(|(_, transport, ep)| (*transport, ep.clone()))
+    }
 
+    async fn publish_path(&self, ep: Option<(UnderlayTransportId, DynEndpoint)>) {
         // The parent owns the last route, including across a PeerPd restart.
-        // A round without a reply withdraws a stale route and allows DERP.
         if let Err(error) = self
             .env
             .publish_noretain(PeerBestPath {
                 peer: self.peer_id,
-                ep: best,
+                ep,
             })
             .await
         {
             tracing::warn!(%error, "publishing peer path");
         }
+    }
 
-        self.started_probing = ready;
-        let Some(disco_key) = self.disco_key.filter(|_| ready) else {
-            tracing::trace!("not enough endpoint information to probe");
-            return;
-        };
+    async fn start_probes(&mut self) -> Option<DynEndpoint> {
+        let disco_key = self.disco_key.filter(|_| {
+            !self.coord_endpoints_ctrl.is_empty() && !self.this_node_endpoints.is_empty()
+        });
+        self.started_probing = disco_key.is_some();
+        let best = disco_key.and_then(|_| self.best_path());
+        self.tx_lookup.clear();
+        self.current_probes.clear();
+        self.publish_path(best.clone()).await;
+        let disco_key = disco_key?;
 
         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
         // already filtered at reception-time by Endpoint::is_disco_coordinator.
@@ -346,6 +353,7 @@ impl PeerPd {
             )
             .await;
         }
+        best.map(|(_, ep)| ep)
     }
 
     // this is an associated fn because we need to do a partial reborrow through self
@@ -394,6 +402,7 @@ impl PeerPd {
             ProbeState::InFlight {
                 sent: Instant::now(),
                 transaction: tx_id,
+                deadline: None,
             },
         );
         tx_lookup.insert(tx_id, ep);
@@ -446,9 +455,44 @@ impl kameo::Actor for PeerPd {
 impl Message<ScheduleProbe> for PeerPd {
     type Reply = ();
 
-    async fn handle(&mut self, _: ScheduleProbe, _: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, _: ScheduleProbe, ctx: &mut Context<Self, Self::Reply>) {
         self.gc_seen_endpoints();
-        self.start_probes().await;
+        let Some(ep) = self.start_probes().await else {
+            return;
+        };
+        let Some(ProbeState::InFlight {
+            transaction,
+            deadline,
+            ..
+        }) = self.current_probes.get_mut(&ep)
+        else {
+            self.publish_path(None).await;
+            return;
+        };
+        let check = CheckPath(*transaction);
+        let owner = ctx.actor_ref().downgrade();
+        *deadline = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+            // Do not wait another full probe round after losing a working
+            // path. That misses TCP's 7 s retransmit and can stall until 15 s.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            if let Some(owner) = owner.upgrade() {
+                let _ = owner.tell(check).await;
+            }
+        })));
+    }
+}
+
+struct CheckPath(TxId);
+
+impl Message<CheckPath> for PeerPd {
+    type Reply = ();
+
+    async fn handle(&mut self, check: CheckPath, _: &mut Context<Self, Self::Reply>) {
+        // A pong or a new round can be queued ahead of this message.
+        if let Some(ep) = self.tx_lookup.remove(&check.0) {
+            self.current_probes.remove(&ep);
+            self.publish_path(self.best_path()).await;
+        }
     }
 }
 
@@ -637,6 +681,53 @@ mod tests {
         peer.start_probes().await;
         assert!(path().await?.is_none());
         assert!(!peer.started_probing);
+        discoverer.stop_gracefully().await?;
+        Ok(())
+    }
+
+    // Supply a previous round on the real peer actor, then let it send the
+    // next probe. No network transport is present to answer it.
+    struct SeedPath;
+
+    impl Message<SeedPath> for PeerPd {
+        type Reply = ();
+        async fn handle(&mut self, _: SeedPath, _: &mut Context<Self, Self::Reply>) {
+            let remote = ts_keys::NodeState::generate();
+            self.disco_key = Some(remote.disco_keys.public);
+            self.coord_endpoints_ctrl
+                .insert(DynEndpoint::derp(remote.node_keys.public));
+            self.this_node_endpoints = Arc::new([ts_control::Endpoint {
+                endpoint: ([192, 0, 2, 2], 1234).into(),
+                ty: ts_control::EndpointType::Stun,
+            }]);
+            self.endpoints_ctrl.insert(endpoint(1));
+            self.current_probes.insert(
+                endpoint(1),
+                ProbeState::Success {
+                    latency: Duration::from_millis(5),
+                    transport: UnderlayTransportId(1),
+                },
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_path_is_withdrawn_before_the_next_round()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let env = Env::new(ts_keys::NodeState::generate());
+        let discoverer = PathDiscoverer::spawn(env.clone());
+        let active: ActivePeers = Arc::new([PeerId(1)].into());
+        discoverer.ask(active).await?;
+        let peer = env
+            .lookup::<PeerPd>(Some(PeerPd::actor_name(PeerId(1))))
+            .await?;
+        peer.ask(SeedPath).await?;
+        peer.ask(ScheduleProbe).await?;
+        let paths = async || env.bus.ask(GetRetained::<BestPaths>::default()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(paths().await?.is_some_and(|p| p.0.len() == 1));
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(paths().await?.is_some_and(|p| p.0.is_empty()));
         discoverer.stop_gracefully().await?;
         Ok(())
     }

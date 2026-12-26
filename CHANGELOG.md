@@ -4,8 +4,23 @@ Record breaking or significant changes here. All dates are UTC.
 
 ## Unreleased - January 2027
 
+Entries marked "network recovery trial" are experimental changes in this fork. They are not part of
+an upstream release and are not officially supported by Tailscale.
+
 - Fixed (Rust API, network recovery trial): cloned devices share TCP source port allocation
   to avoid immediately reusing a recently closed connection to the same peer.
+- Fixed (ts_control, ts_runtime, network recovery trial): waiting for machine approval is no longer
+  treated as a rejection. An expired node key keeps its login URL, and a refused registration is
+  retried once per connection with the auth key added or left out.
+- Fixed (ts_runtime, network recovery trial): peers that re-register, change node keys or exchange
+  names no longer stop peer tracking or keep a stale tunnel. A patch that claims another peer's node
+  key is ignored.
+- Fixed (ts_runtime, ts_derp, ts_tunnel, network recovery trial): lost paths are detected sooner. A
+  stalled TCP dial rechecks the direct path, outgoing traffic probes a silent relay, and a peer that
+  stays silent after data gets a new handshake. Empty keepalives are no longer acknowledged.
+- Fixed (ts_netstack_smoltcp, network recovery trial): a dropped TCP stream is no longer cut off
+  after 60 seconds while the peer is still acknowledging buffered data. Without progress, it is
+  still released.
 
 ## [0.8.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.8.1) - 2026-12-22
 

@@ -261,7 +261,10 @@ impl ControlSession {
         // On reconnect try the registered node first. An ephemeral node
         // may have been deleted while offline. Only then try the original
         // enrollment key once, without resending it on every map reconnect.
+        // A new process cannot tell whether its node is already registered, so
+        // it sends the key first, and tries the node alone if that is refused.
         let mut enroll = !self.registered;
+        let mut fallback = self.params.auth_key.is_some();
         let mut followup = None;
         let mut login_url = None;
         loop {
@@ -302,21 +305,17 @@ impl ControlSession {
                     sleep(Duration::from_secs(30)).await;
                     continue;
                 }
-                Err(RegistrationError::MachineNotAuthorized(url))
-                    if !enroll && !interactive && self.params.auth_key.is_some() =>
-                {
-                    login_url = url;
-                    enroll = true;
-                    followup = None;
-                    continue;
+                Err(RegistrationError::MachineNotAuthorized(url)) => {
+                    match refused(url, interactive, &mut fallback, &mut login_url) {
+                        Some(auth) => auth,
+                        None => {
+                            tracing::warn!(with_key = enroll, "registration refused, retrying");
+                            enroll = !enroll;
+                            followup = None;
+                            continue;
+                        }
+                    }
                 }
-                Err(RegistrationError::MachineNotAuthorized(Some(url))) => {
-                    AuthResponse::InteractiveAuthRequired(url)
-                }
-                Err(RegistrationError::MachineNotAuthorized(None)) => login_url.take().map_or(
-                    AuthResponse::KeyRejected,
-                    AuthResponse::InteractiveAuthRequired,
-                ),
                 Err(e) => return Err(ControlError::from(e).into()),
             };
             if owner.tell(auth.clone()).await.is_err() {
@@ -412,6 +411,26 @@ impl ControlSession {
             .map_err(|_| ControlError::NetworkError(Operation::MapRequest))?
             .map_err(ControlError::from)
     }
+}
+
+/// Handle a refused registration. `None` means to retry with the key added or
+/// left out, which `fallback` allows once per connection.
+fn refused(
+    url: Option<url::Url>,
+    interactive: bool,
+    fallback: &mut bool,
+    login_url: &mut Option<url::Url>,
+) -> Option<AuthResponse> {
+    if !interactive && std::mem::take(fallback) {
+        *login_url = url;
+        return None;
+    }
+    // Always clear the saved URL, so that a failed login cannot offer it again.
+    let saved = login_url.take();
+    Some(url.or(saved).map_or(
+        AuthResponse::KeyRejected,
+        AuthResponse::InteractiveAuthRequired,
+    ))
 }
 
 struct AwaitingApproval;
@@ -576,6 +595,38 @@ mod tests {
         type Reply = usize;
         async fn handle(&mut self, _: PendingCount, _: &mut Context<Self, Self::Reply>) -> usize {
             self.pending_ipv4.len() + self.pending_auth_requests.len()
+        }
+    }
+
+    #[test]
+    fn refused_registration_falls_back_once_and_keeps_the_login_url() {
+        let first: url::Url = "https://example.test/1".parse().unwrap();
+        let second: url::Url = "https://example.test/2".parse().unwrap();
+        let login = |url: &url::Url| Some(AuthResponse::InteractiveAuthRequired(url.clone()));
+
+        for (urls, expected) in [
+            ([None, None], Some(AuthResponse::KeyRejected)),
+            ([Some(&first), None], login(&first)),
+            ([None, Some(&second)], login(&second)),
+            ([Some(&first), Some(&second)], login(&second)),
+        ] {
+            let (mut fallback, mut saved) = (true, None);
+            let [one, two] = urls.map(|url| url.cloned());
+            assert_eq!(refused(one, false, &mut fallback, &mut saved), None);
+            assert_eq!(refused(two, false, &mut fallback, &mut saved), expected);
+            // A refused browser login ends the attempt.
+            assert_eq!(
+                refused(None, true, &mut fallback, &mut saved),
+                Some(AuthResponse::KeyRejected)
+            );
+        }
+
+        // Without a key, or during a browser login, there is no fallback.
+        for (interactive, mut fallback) in [(false, false), (true, true)] {
+            assert_eq!(
+                refused(None, interactive, &mut fallback, &mut None),
+                Some(AuthResponse::KeyRejected)
+            );
         }
     }
 

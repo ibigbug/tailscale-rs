@@ -132,6 +132,7 @@ pub async fn register(
 ) -> Result<(), RegistrationError> {
     let node_public_key = node_keystate.node_keys.public;
     let network_lock_public_key = node_keystate.network_lock_keys.public;
+    let polling = followup.is_some();
 
     let register_req = RegisterRequest {
         version: CapabilityVersion::CURRENT,
@@ -194,18 +195,29 @@ pub async fn register(
 
     let register_resp: RegisterResponse = serde_json::from_str(body)?;
 
+    // An expired node key after a browser login stays final. Following yet
+    // another URL right away could spin.
+    let expired = register_resp.node_key_expired;
     authorization(
         register_resp.machine_authorized,
         register_resp.auth_url,
-        !register_resp.error.is_empty() || register_resp.node_key_expired,
+        !register_resp.error.is_empty() || (polling && expired),
+        expired,
     )
 }
 
-fn authorization(authorized: bool, url: &str, rejected: bool) -> Result<(), RegistrationError> {
-    if rejected {
+/// `rejected` overrides every other field. An `expired` node key can still be
+/// renewed through the login URL, if there is one.
+fn authorization(
+    authorized: bool,
+    url: &str,
+    rejected: bool,
+    expired: bool,
+) -> Result<(), RegistrationError> {
+    if rejected || (expired && url.is_empty()) {
         return Err(RegistrationError::MachineNotAuthorized(None));
     }
-    if authorized {
+    if authorized && !expired {
         return Ok(());
     }
     if !url.is_empty() {
@@ -221,17 +233,39 @@ mod tests {
     #[test]
     fn pending_approval_is_distinct_from_rejection() {
         assert_eq!(
-            authorization(false, "", false),
+            authorization(false, "", false, false),
             Err(RegistrationError::ApprovalPending)
         );
         assert_eq!(
-            authorization(true, "", true),
+            authorization(true, "", true, false),
             Err(RegistrationError::MachineNotAuthorized(None))
         );
         assert!(matches!(
-            authorization(false, "https://example.test/", false),
+            authorization(false, "https://example.test/", false, false),
             Err(RegistrationError::MachineNotAuthorized(Some(_)))
         ));
-        assert!(authorization(true, "", false).is_ok());
+        assert!(authorization(true, "", false, false).is_ok());
+    }
+
+    #[test]
+    fn expired_node_key_keeps_its_login_url() {
+        let url = "https://example.test/";
+        for authorized in [false, true] {
+            assert_eq!(
+                authorization(authorized, url, false, true),
+                Err(RegistrationError::MachineNotAuthorized(Some(
+                    url.parse().unwrap()
+                )))
+            );
+            assert_eq!(
+                authorization(authorized, "", false, true),
+                Err(RegistrationError::MachineNotAuthorized(None))
+            );
+            // An error invalidates all other fields, including the URL.
+            assert_eq!(
+                authorization(authorized, url, true, true),
+                Err(RegistrationError::MachineNotAuthorized(None))
+            );
+        }
     }
 }

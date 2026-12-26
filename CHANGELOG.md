@@ -18,14 +18,17 @@ an upstream release and are not officially supported by Tailscale.
 - Fixed (ts_runtime, ts_derp, ts_tunnel, network recovery trial): lost paths are detected sooner. A
   stalled TCP dial rechecks the direct path, outgoing traffic probes a silent relay, and a peer that
   stays silent after data gets a new handshake. Empty keepalives are no longer acknowledged.
-- Fixed (ts_derp, network recovery trial): a device that only receives now notices a dead relay
-  sooner. If the relay goes silent for 3 seconds after delivering peer data, it is probed once. Idle
-  connections send no extra traffic.
+- Fixed (ts_runtime, network recovery trial): a peer packet received at least 5 seconds after
+  connecting to a relay clears the earlier reconnect backoff. Continued outages still back off.
+- Fixed (ts_derp, network recovery trial): a device that only receives now probes the relay once if
+  it goes silent for 3 seconds after delivering peer data. Idle connections send no extra traffic.
+  The response timeout for a probe starts only after the ping has been sent.
 - Fixed (ts_tls_util, network recovery trial): HTTPS control URLs with an IPv6 literal host, such as
   `https://[fd00::2]/`, are now accepted.
 - Fixed (ts_netstack_smoltcp, network recovery trial): a dropped TCP stream is no longer cut off
-  after 60 seconds while the peer is still acknowledging buffered data. Without progress, it is
-  still released.
+  after 60 seconds while the peer is still acknowledging buffered data. With unacknowledged data, it
+  is released after at most 120 seconds without progress; with an empty queue, the limit stays at 60
+  seconds.
 
 ## [0.8.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.8.1) - 2026-12-22
 

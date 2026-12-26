@@ -156,7 +156,7 @@ impl Actor for NetmonActor {
 
         env.register(Some(mon.ty().as_ref().to_smolstr()), &slf)
             .await
-            .unwrap();
+            .map_err(io::Error::other)?;
 
         Ok(Self {
             env,
@@ -211,10 +211,9 @@ impl Message<StreamMessage<Vec<io::Result<Event>>, (), ()>> for NetmonActor {
 
         tracing::debug!(n_coalesced_events = events.len(), "netmon mutation");
 
-        self.env
-            .publish(Arc::new(self.state.clone()))
-            .await
-            .unwrap();
+        if let Err(error) = self.env.publish(Arc::new(self.state.clone())).await {
+            tracing::debug!(%error, "network state bus stopped");
+        }
     }
 }
 

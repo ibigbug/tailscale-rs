@@ -47,7 +47,9 @@ impl Message<IncomingDiscoMsg> for Disco {
                     return;
                 };
 
-                let cmm = pkt.as_msg::<ts_disco_protocol::CallMeMaybe>().unwrap();
+                let Some(cmm) = pkt.as_msg::<ts_disco_protocol::CallMeMaybe>() else {
+                    return;
+                };
 
                 for ep in &cmm.endpoints {
                     let addr = ep.socket_addr();
@@ -55,7 +57,7 @@ impl Message<IncomingDiscoMsg> for Disco {
 
                     let tx_id = rand::random();
 
-                    let buf = Self::mk_pkt::<Ping>(
+                    let Some(buf) = Self::mk_pkt::<Ping>(
                         Ping::size_with_padding(0),
                         &self.env.keys.disco_keys,
                         pkt.sender_pubkey(),
@@ -63,7 +65,9 @@ impl Message<IncomingDiscoMsg> for Disco {
                             ping.node_key = self.env.keys.node_keys.public;
                             ping.tx_id = tx_id;
                         },
-                    );
+                    ) else {
+                        continue;
+                    };
 
                     tracing::debug!(
                         %addr,
@@ -72,17 +76,23 @@ impl Message<IncomingDiscoMsg> for Disco {
                         "sent callmemaybe response ping"
                     );
 
-                    self.env
+                    if self
+                        .env
                         .publish_noretain(SendDisco {
                             buf: buf.clone(),
                             ep,
                         })
                         .await
-                        .unwrap();
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
             }
             Some(MessageType::Ping) => {
-                let ping = pkt.as_msg::<Ping>().unwrap();
+                let Some(ping) = pkt.as_msg::<Ping>() else {
+                    return;
+                };
                 tracing::debug!(?ping, "got ping");
 
                 let Some(sender) = msg.sender.as_udp() else {
@@ -90,7 +100,7 @@ impl Message<IncomingDiscoMsg> for Disco {
                     return;
                 };
 
-                let buf = Self::mk_pkt::<Pong>(
+                let Some(buf) = Self::mk_pkt::<Pong>(
                     Pong::size(),
                     &self.env.keys.disco_keys,
                     pkt.sender_pubkey(),
@@ -98,15 +108,21 @@ impl Message<IncomingDiscoMsg> for Disco {
                         pong.tx_id = ping.tx_id;
                         pong.src = sender.into();
                     },
-                );
+                ) else {
+                    return;
+                };
 
-                self.env
+                if self
+                    .env
                     .publish_noretain(SendDisco {
                         buf,
                         ep: msg.sender,
                     })
                     .await
-                    .unwrap();
+                    .is_err()
+                {
+                    tracing::debug!("discovery bus stopped")
+                }
             }
             Some(MessageType::Pong) => {
                 // ignore, handled by path discovery
@@ -127,7 +143,7 @@ impl Disco {
         disco_keys: &DiscoKeyPair,
         rcpt_key: &DiscoPublicKey,
         f: impl FnOnce(&mut Msg),
-    ) -> Bytes
+    ) -> Option<Bytes>
     where
         Msg: ?Sized
             + ts_disco_protocol::Message
@@ -139,11 +155,11 @@ impl Disco {
         let msg_size = ts_disco_protocol::Packet::size_for_message(payload_size);
         let mut buf = BytesMut::zeroed(msg_size);
 
-        let resp = ts_disco_protocol::Packet::init_from_bytes::<Msg>(&mut buf, f).unwrap();
+        let resp = ts_disco_protocol::Packet::init_from_bytes::<Msg>(&mut buf, f).ok()?;
 
         resp.encrypt_in_place(&disco_keys.private, rcpt_key, rand::random())
-            .unwrap();
+            .ok()?;
 
-        buf.freeze()
+        Some(buf.freeze())
     }
 }

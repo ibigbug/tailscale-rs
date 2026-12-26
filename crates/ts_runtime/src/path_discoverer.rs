@@ -102,10 +102,13 @@ impl kameo::Actor for PathDiscoverer {
 
 impl PathDiscoverer {
     async fn publish_best_paths(&self) {
-        self.env
+        if let Err(error) = self
+            .env
             .publish(BestPaths(Arc::new(self.best_paths.clone())))
             .await
-            .unwrap();
+        {
+            tracing::debug!(%error, "publishing best paths during shutdown");
+        }
     }
 }
 
@@ -121,7 +124,9 @@ impl Message<ActivePeers> for PathDiscoverer {
                 .spawn()
                 .await;
 
-            aref.wait_for_startup_result().await.unwrap();
+            if let Err(error) = aref.wait_for_startup_result().await {
+                tracing::warn!(?error, "peer discovery failed to start");
+            }
         }
 
         let previous = self.best_paths.len();
@@ -320,7 +325,7 @@ impl PeerPd {
             .iter()
             .filter(|_| !self.this_node_endpoints.is_empty())
         {
-            let cmm_pkt = Disco::mk_pkt::<CallMeMaybe>(
+            let Some(cmm_pkt) = Disco::mk_pkt::<CallMeMaybe>(
                 CallMeMaybe::size_for_endpoint_count(self.this_node_endpoints.len()),
                 &self.env.keys.disco_keys,
                 &disco_key,
@@ -333,15 +338,21 @@ impl PeerPd {
                         *tgt = ep.endpoint.into();
                     }
                 },
-            );
+            ) else {
+                continue;
+            };
 
-            self.env
+            if self
+                .env
                 .publish_noretain(SendDisco {
                     ep: ep.clone(),
                     buf: cmm_pkt,
                 })
                 .await
-                .unwrap();
+                .is_err()
+            {
+                break;
+            }
 
             tracing::trace!(?ep, sent_eps = ?self.this_node_endpoints, "sent callmemaybe");
         }
@@ -387,7 +398,7 @@ impl PeerPd {
         tracing::Span::current()
             .record("tx_id", tracing::field::debug(IterFmt::contiguous(&tx_id)));
 
-        let ping_buf = Disco::mk_pkt::<Ping>(
+        let Some(ping_buf) = Disco::mk_pkt::<Ping>(
             Ping::size_with_padding(0),
             &env.keys.disco_keys,
             &disco_key,
@@ -395,7 +406,9 @@ impl PeerPd {
                 msg.node_key = env.keys.node_keys.public;
                 msg.tx_id = tx_id;
             },
-        );
+        ) else {
+            return;
+        };
 
         if let Err(error) = env.publish_noretain(SendDisco { ep, buf: ping_buf }).await {
             tracing::debug!(%error, "could not send discovery ping");

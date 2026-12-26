@@ -187,7 +187,7 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                     // SAFETY: we just parsed this from the same buffer, so type/version are set correctly.
                     |buf| unsafe { Packet::from_bytes_unchecked(buf) },
                 )
-                .unwrap();
+                .ok()?;
 
                 let pkt = IncomingDiscoMsg {
                     transport: transport_id,
@@ -200,8 +200,10 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                 Some(pkt)
             });
 
-            if let Some(pkt) = pkt {
-                self.env.publish_noretain(pkt).await.unwrap();
+            if let Some(pkt) = pkt
+                && self.env.publish_noretain(pkt).await.is_err()
+            {
+                return;
             }
         }
     }
@@ -221,14 +223,18 @@ impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
         };
 
         for pkt in pkts {
-            self.env
+            if self
+                .env
                 .publish_noretain(IncomingStunMsg {
                     transport: transport_id,
                     pkt: pkt.freeze(),
                     sender: ep.clone(),
                 })
                 .await
-                .unwrap();
+                .is_err()
+            {
+                return;
+            }
         }
     }
 }
@@ -256,7 +262,9 @@ impl Message<StreamMessage<ActivePeers, (), ()>> for DataplaneActor {
 
         tracing::debug!(active_peers = ?peers, "new active_peers");
 
-        self.env.publish(peers).await.unwrap();
+        if self.env.publish(peers).await.is_err() {
+            ctx.stop();
+        }
     }
 }
 

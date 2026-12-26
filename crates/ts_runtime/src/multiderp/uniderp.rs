@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use futures::FutureExt;
 use kameo::{
@@ -8,7 +8,7 @@ use kameo::{
 };
 use smol_str::SmolStr;
 use tokio::{
-    sync::{Mutex, watch},
+    sync::{Mutex, Notify, watch},
     time::{Instant, sleep, timeout},
 };
 use ts_control::DerpRegion;
@@ -21,6 +21,7 @@ use crate::{
     Task,
     dataplane::{DataplaneActor, NewUnderlayTransport},
     derp_latency,
+    direct::NewEndpoints,
     env::Env,
     kv,
     multiderp::{Multiderp, SetRegionTransportId},
@@ -49,6 +50,7 @@ pub struct Uniderp {
     task: ActorRef<ErasedTask>,
 
     home_derp_tx: watch::Sender<bool>,
+    endpoints: Arc<[ts_control::Endpoint]>,
 
     env: Env,
 }
@@ -106,6 +108,7 @@ impl kameo::Actor for Uniderp {
             region: args.region,
             transport_id,
             home_derp_rx,
+            network_changed: Arc::default(),
             to_dataplane,
             keys: args.env.keys.node_keys.clone(),
             from_dataplane: Arc::new(Mutex::new(from_dataplane)),
@@ -113,6 +116,7 @@ impl kameo::Actor for Uniderp {
 
         let task = Task::spawn_link(&slf, start_runner(runner.clone()).boxed()).await;
 
+        args.env.subscribe::<NewEndpoints>(&slf).await?;
         args.env.subscribe_store::<kv::DerpMap>(&slf, KV_OWNER);
 
         args.env
@@ -123,6 +127,7 @@ impl kameo::Actor for Uniderp {
             runner_state: runner,
             transport_id,
             home_derp_tx,
+            endpoints: Arc::default(),
             task,
             env: args.env,
         })
@@ -142,6 +147,21 @@ impl kameo::Actor for Uniderp {
             .await?;
 
         Ok(())
+    }
+}
+
+impl Message<NewEndpoints> for Uniderp {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: NewEndpoints, _: &mut Context<Self, Self::Reply>) {
+        if self.endpoints != msg.0 {
+            self.endpoints = msg.0;
+            if !self.endpoints.is_empty() {
+                // Interrupt a pending backoff only. A working relay need
+                // not reconnect just because another interface appeared.
+                self.runner_state.network_changed.notify_waiters();
+            }
+        }
     }
 }
 
@@ -218,6 +238,7 @@ struct Runner {
     region: DerpRegion,
     transport_id: UnderlayTransportId,
     home_derp_rx: watch::Receiver<bool>,
+    network_changed: Arc<Notify>,
     to_dataplane: Tx<FromUnderlay>,
     from_dataplane: Arc<Mutex<Rx<ToUnderlay>>>,
     keys: NodeKeyPair,
@@ -247,6 +268,10 @@ impl Runner {
                     tokio::select! {
                         biased;
                         _ = &mut retry => break,
+                        _ = self.network_changed.notified() => {
+                            delay = Duration::from_secs(1);
+                            break;
+                        }
                         next = packets.recv() => {
                             let Some(batch) = next else { return };
                             pending = Some(batch);
@@ -269,17 +294,28 @@ impl Runner {
 
             let start = Instant::now();
             let result = async {
-                let transport =
-                    timeout(Duration::from_secs(20), connect())
-                        .await
-                        .map_err(|_| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "DERP connect stalled",
-                            )
-                        })??;
-                if let Some(batch) = pending {
-                    transport.send([batch]).await?;
+                let dial = timeout(Duration::from_secs(20), connect());
+                tokio::pin!(dial);
+                let mut recent = VecDeque::from_iter(pending);
+                let transport = loop {
+                    tokio::select! {
+                        biased;
+                        ready = &mut dial => break ready.map_err(|_| {
+                            std::io::Error::new(std::io::ErrorKind::TimedOut, "DERP connect stalled")
+                        })??,
+                        next = packets.recv() => {
+                            let Some(batch) = next else { return Ok(()) };
+                            // The producer is unbounded even while a dial
+                            // hangs. Bound replay and preserve FIFO order.
+                            if recent.len() == 32 {
+                                recent.pop_front();
+                            }
+                            recent.push_back(batch);
+                        }
+                    }
+                };
+                if !recent.is_empty() {
+                    transport.send(recent).await?;
                 }
                 if !delay.is_zero() {
                     tracing::info!("DERP reconnected");
@@ -400,12 +436,14 @@ mod tests {
             },
             transport_id: UnderlayTransportId(1),
             home_derp_rx,
+            network_changed: Arc::default(),
             to_dataplane,
             from_dataplane: Arc::new(Mutex::new(from_dataplane)),
             keys: NodeKeyPair::random(),
         };
         let endpoint = DynEndpoint::derp(runner.keys.public);
         let queue = runner.from_dataplane.clone();
+        let changed = runner.network_changed.clone();
         let task = tokio::spawn(async move {
             runner
                 .run(|| {
@@ -426,6 +464,9 @@ mod tests {
         }
         sleep(Duration::from_secs(1)).await;
         assert!(times.is_empty());
+        let restored = Instant::now();
+        changed.notify_waiters();
+        assert_eq!(times.recv().await, Some(restored));
         drop(outbound);
         timeout(Duration::from_millis(10), task).await??;
         assert!(queue.lock().await.is_empty());

@@ -36,7 +36,7 @@ zerocopy.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 ts_cli_util.workspace = true
 ts_control_serde.workspace = true
 

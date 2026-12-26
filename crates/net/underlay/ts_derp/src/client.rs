@@ -1,10 +1,12 @@
-use core::fmt;
+use core::{fmt, time::Duration};
+use std::io;
 
 use crypto_box::aead::{Aead, AeadCore, AeadMutInPlace, OsRng};
 use futures::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
     sync::Mutex,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_util::codec::{FramedRead, FramedWrite};
 use ts_http_util::Client as _;
@@ -23,9 +25,19 @@ type DefaultIo = ts_http_util::Upgraded;
 /// Type alias for the default derp client over upgraded HTTP on a tokio executor.
 pub type DefaultClient = Client<DefaultIo>;
 
+const READ_TIMEOUT: Duration = Duration::from_secs(2 * frame::KEEP_ALIVE as u64);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct Reader<Io> {
+    frames: FramedRead<ReadHalf<Io>, frame::Codec>,
+    // Outbound activity can cancel recv_one. Only a complete inbound frame
+    // (including a keepalive or ping) proves this connection is alive.
+    deadline: Instant,
+}
+
 /// Single-region DERP client.
 pub struct Client<Io> {
-    read_conn: Mutex<FramedRead<ReadHalf<Io>, frame::Codec>>,
+    read_conn: Mutex<Reader<Io>>,
     write_conn: Mutex<FramedWrite<WriteHalf<Io>, frame::Codec>>,
 }
 
@@ -34,7 +46,10 @@ pub struct Client<Io> {
 pub async fn connect<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Result<Option<DefaultIo>, Error> {
-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await.unwrap() else {
+    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region)
+        .await
+        .map_err(io::Error::other)?
+    else {
         return Ok(None);
     };
 
@@ -112,7 +127,10 @@ where
         tracing::trace!(server_info = ?info);
 
         Ok(Self {
-            read_conn: Mutex::new(fr),
+            read_conn: Mutex::new(Reader {
+                frames: fr,
+                deadline: Instant::now() + READ_TIMEOUT,
+            }),
             write_conn: Mutex::new(fw),
         })
     }
@@ -139,10 +157,15 @@ where
     ) -> Result<(), Error> {
         let raw = RawFrame::from_body(frame, additional_payload.len())?;
 
-        {
-            let mut wr = self.write_conn.lock().await;
-            wr.send((raw, additional_payload)).await?;
-        }
+        timeout(WRITE_TIMEOUT, async {
+            self.write_conn
+                .lock()
+                .await
+                .send((raw, additional_payload))
+                .await
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DERP write stalled"))??;
 
         Ok(())
     }
@@ -158,9 +181,14 @@ where
         loop {
             let frame = {
                 let mut r = self.read_conn.lock().await;
-                r.next().await.ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "derp stream ended")
-                })??
+                let frame = timeout_at(r.deadline, r.frames.next())
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DERP read stalled"))?
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "derp stream ended")
+                    })??;
+                r.deadline = Instant::now() + READ_TIMEOUT;
+                frame
             };
             let frame = frame.get();
 
@@ -169,8 +197,6 @@ where
                 // TODO (dylan): handle other data message types (ForwardPacket, etc)
                 #[allow(deprecated)]
                 FrameType::KeepAlive => {
-                    // TODO (dylan): do we need to do anything on KeepAlive other than reset a timer?
-                    // TODO (dylan): handle KeepAlive timer
                     tracing::trace!("received KeepAlive frame");
                 }
                 FrameType::Ping => {
@@ -187,7 +213,9 @@ where
                     tracing::trace!(payload = ?pong.payload, "pong");
                 }
                 FrameType::PeerGone => {
-                    let (gone, _rest) = frame.as_type::<PeerGone>().unwrap();
+                    let (gone, _rest) = frame.as_type::<PeerGone>().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid DERP frame")
+                    })?;
 
                     tracing::debug!(
                         peer = %gone.key,
@@ -196,7 +224,10 @@ where
                     );
                 }
                 FrameType::RecvPacket => {
-                    let (recv, payload) = frame.as_type::<frame::RecvPacket>().unwrap();
+                    let (recv, payload) =
+                        frame.as_type::<frame::RecvPacket>().ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "invalid DERP frame")
+                        })?;
 
                     return Ok((recv.src, payload.into()));
                 }
@@ -214,7 +245,9 @@ impl Client<DefaultIo> {
         region: impl IntoIterator<Item = &'c ServerConnInfo>,
         node_keypair: &NodeKeyPair,
     ) -> Result<Self, Error> {
-        let conn = connect(region).await?.unwrap();
+        let conn = connect(region).await?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "no DERP server available")
+        })?;
 
         Client::handshake(conn, node_keypair).await
     }
@@ -313,5 +346,80 @@ where
             .recv_one()
             .await
             .map(|(k, pkt)| (DynEndpoint::derp(k), [pkt]))]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
+
+    use super::*;
+
+    fn test_client(io: DuplexStream) -> Client<DuplexStream> {
+        let (reader, writer) = tokio::io::split(io);
+        Client {
+            read_conn: Mutex::new(Reader {
+                frames: FramedRead::new(reader, frame::Codec),
+                deadline: Instant::now() + READ_TIMEOUT,
+            }),
+            write_conn: Mutex::new(FramedWrite::new(writer, frame::Codec)),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_reads_and_partial_frames_do_not_extend_liveness() -> Result<(), Error> {
+        let (io, mut remote) = duplex(256);
+        let client = test_client(io);
+        let start = Instant::now();
+        // One byte of the frame header, then only outgoing traffic.
+        remote.write_all(&[0x06]).await?;
+        for _ in 0..3 {
+            assert!(timeout(READ_TIMEOUT / 4, client.recv_one()).await.is_err());
+        }
+        assert!(matches!(client.recv_one().await,
+            Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(start.elapsed(), READ_TIMEOUT);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(deprecated)]
+    async fn keepalive_resets_deadline_without_delivering_a_packet() -> Result<(), Error> {
+        let (io, remote) = duplex(256);
+        let client = test_client(io);
+        let server = test_client(remote);
+        let start = Instant::now();
+        for _ in 0..4 {
+            server.send_frame(&frame::KeepAlive).await?;
+            assert!(timeout(READ_TIMEOUT / 2, client.recv_one()).await.is_err());
+        }
+        let src = NodeKeyPair::random().public;
+        server
+            .send_frame_with_extra(&frame::RecvPacket { src }, b"hello")
+            .await?;
+        let (_, payload) = client.recv_one().await?;
+        assert_eq!(payload.as_ref(), b"hello");
+        assert!(start.elapsed() >= READ_TIMEOUT * 2);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_write_expires() {
+        let (io, _remote) = duplex(1);
+        let client = test_client(io);
+        let start = Instant::now();
+        assert!(
+            matches!(client.send_one(NodeKeyPair::random().public, &[0; 128]).await,
+            Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut)
+        );
+        assert_eq!(start.elapsed(), WRITE_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn empty_region_is_a_connection_error() {
+        assert!(
+            matches!(DefaultClient::connect(&[], &NodeKeyPair::random()).await,
+            Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::NotConnected)
+        );
     }
 }

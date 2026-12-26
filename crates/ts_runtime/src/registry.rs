@@ -8,10 +8,12 @@ use kameo::{
     Reply,
     actor::{ActorRef, Spawn, WeakActorRef},
     error::{BoxSendError, Infallible, SendError},
+    mailbox::Signal,
     message::{Context, Message},
-    reply::{BoxReplySender, DelegatedReply, ForwardedReply, ReplyError},
+    reply::{BoxReplySender, DelegatedReply, ReplyError, ReplySender},
 };
 use smol_str::SmolStr;
+use tokio::sync::mpsc::error::TrySendError;
 
 /// Name for a canonical actor instance.
 const CANONICAL: SmolStr = SmolStr::new_static("__canonical__");
@@ -203,7 +205,7 @@ where
         }
     }
 
-    /// Wait until an actor is registered with the given name.
+    /// Wait until a running actor is registered with the given name.
     pub const fn wait(mut self, wait: bool) -> Self {
         self.wait = wait;
         self
@@ -228,6 +230,8 @@ where
                 .actors
                 .get(&msg.id)
                 .map(|x| x.downcast_ref::<WeakActorRef<A>>().unwrap())
+                // A stopped actor stays registered. Wait for its replacement instead.
+                .filter(|x| !msg.wait || x.upgrade().is_some_and(|aref| aref.is_alive()))
                 .cloned();
 
             match (&aref, msg.wait) {
@@ -319,20 +323,9 @@ where
     }
 }
 
-/// Wrapper around [`ForwardedReply`] that handles forwards into the registry.
-///
-/// This is needed because [`ForwardedReply`] doesn't let you construct a [`SendError`] variant
-/// directly.
-pub enum RegistryForward<M, R>
-where
-    M: Send + 'static,
-    R: Reply,
-{
-    /// The message was successfully forwarded or failed to be forwarded
-    Forwarded(ForwardedReply<M, R>),
-    ActorDead(M),
-    NotFound(M),
-}
+/// Marker for a forward whose caller, if any, is answered by the target or was already sent the
+/// delivery error. It only tells the caller how to downcast that answer.
+pub struct RegistryForward<M, R>(PhantomData<(M, R)>);
 
 impl<M, R> Reply for RegistryForward<M, R>
 where
@@ -344,50 +337,24 @@ where
     type Value = Result<Self::Ok, Self::Error>;
 
     fn to_result(self) -> Result<Self::Ok, Self::Error> {
-        match self {
-            Self::Forwarded(res) => res.to_result(),
-            Self::NotFound(m) => Err(SendError::ActorNotRunning(m)),
-            Self::ActorDead(m) => Err(SendError::ActorNotRunning(m)),
-        }
-        .inspect_err(|e| {
-            tracing::trace!(error = ?e, "forward error");
-        })
+        unreachable!("the reply sender was already taken")
     }
 
+    /// Returning an error here would stop the registry.
     fn into_any_err(self) -> Option<Box<dyn ReplyError>> {
-        match self {
-            Self::Forwarded(res) => res.into_any_err(),
-            Self::ActorDead(m) => {
-                Some(Box::new(SendError::<M, R::Error>::ActorNotRunning(m)) as Box<dyn ReplyError>)
-            }
-            Self::NotFound(m) => {
-                Some(Box::new(SendError::<M, R::Error>::ActorNotRunning(m)) as Box<dyn ReplyError>)
-            }
-        }
+        None
     }
 
     fn into_value(self) -> Self::Value {
         self.to_result()
     }
 
-    /// If the forwarded reply succeeded, then we can safely assume
-    /// the `Box<dyn Any>` we have here is the ok value of the inner `R`.
-    fn downcast_ok(ok: Box<dyn Any>) -> Self::Ok {
-        *ok.downcast().unwrap()
-    }
-
-    /// The error is either from the inner `R`, or our outer `SendError`.
-    /// We'll try both.
+    /// The error is either from the target's handler (`R::Error`), or the delivery error sent by
+    /// the registry. We'll try both.
     fn downcast_err<N: 'static>(err: BoxSendError) -> SendError<N, Self::Error> {
         err.try_downcast::<N, R::Error>()
             .map(|err| err.map_err(SendError::HandlerError))
-            .unwrap_or_else(|err| {
-                err.downcast::<M, SendError<M, R::Error>>().map_msg(|_| {
-                    unreachable!(
-                        "forwarded reply is only an error if it failed to forward the message"
-                    )
-                })
-            })
+            .unwrap_or_else(|err| err.downcast())
     }
 }
 
@@ -398,25 +365,158 @@ where
 {
     type Reply = RegistryForward<M, A::Reply>;
 
-    #[tracing::instrument(skip_all, fields(msgty = type_name::<M>(), actor = type_name::<A>(), name = %msg.id.name
-    ))]
+    #[tracing::instrument(skip_all, fields(msgty = type_name::<M>(), actor = type_name::<A>()))]
     async fn handle(
         &mut self,
         msg: Forward<A, M>,
         ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let Some(aref) = self.actors.get(&msg.id) else {
-            tracing::trace!("actor not found");
-            return RegistryForward::NotFound(msg.message);
+        let (_, reply) = ctx.reply_sender();
+        let mut reply = reply.map(ReplySender::boxed);
+        let target = self
+            .actors
+            .get(&msg.id)
+            .and_then(|aref| aref.downcast_ref::<WeakActorRef<A>>().unwrap().upgrade());
+
+        // The caller downcasts to exactly this type, see `RegistryForward::downcast_err`.
+        let error: SendError<M, <A::Reply as Reply>::Error> = match target {
+            None => SendError::ActorNotRunning(msg.message),
+            Some(target) => {
+                // Kameo 0.21.1's `try_forward` panics if the mailbox rejects an `ask`: it expects
+                // to get back `(M, ReplySender)`, but only `M` was sent. Send the signal directly
+                // and recover the reply sender from it.
+                let signal = Signal::Message {
+                    message: Box::new(msg.message),
+                    actor_ref: target.clone(),
+                    reply: reply.take(),
+                    sent_within_actor: target.is_current(),
+                    message_name: <A as Message<M>>::name(),
+                    caller_span: tracing::Span::current(),
+                };
+                let Err(mut rejected) = target.mailbox_sender().try_send(signal) else {
+                    return RegistryForward(PhantomData);
+                };
+                let (TrySendError::Full(signal) | TrySendError::Closed(signal)) = &mut rejected;
+                if let Signal::Message { reply: sender, .. } = signal {
+                    reply = sender.take();
+                }
+                SendError::from(rejected)
+            }
         };
 
-        let Some(aref) = aref.downcast_ref::<WeakActorRef<A>>().unwrap().upgrade() else {
-            tracing::trace!("actor dead");
-            return RegistryForward::ActorDead(msg.message);
+        match reply {
+            Some(reply) => drop(reply.send(Err(BoxSendError::HandlerError(Box::new(error))))),
+            None => tracing::debug!(?error, "could not forward tell, message dropped"),
+        }
+
+        RegistryForward(PhantomData)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{pin::pin, task::Poll};
+
+    use futures::poll;
+    use kameo::mailbox;
+
+    use super::*;
+    use crate::{
+        Env, Error, ErrorKind,
+        retained_bus::{GetRetained, Publish, RetainedBus},
+    };
+
+    #[tokio::test]
+    async fn forwards_are_delivered_and_survive_unavailable_targets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let env = Env::new(ts_keys::NodeState::generate());
+        let get = GetRetained::<u32>::default();
+        // Only a running registry can answer with the nested error.
+        let ask_error = async || {
+            let forward = Forward::<RetainedBus, _>::new(None, get);
+            let reply = env.registry.ask(forward).await;
+            reply.err().and_then(SendError::err)
         };
 
-        let result = ctx.try_forward(&aref, msg.message);
+        // Nothing is registered yet.
+        env.tell::<RetainedBus, _>(None, get).await?;
+        let error = ask_error().await;
+        assert!(matches!(error, Some(SendError::ActorNotRunning(_))));
 
-        RegistryForward::Forwarded(result)
+        env.register(None, &env.bus).await?;
+        env.tell::<RetainedBus, _>(None, Publish::retained(7_u32))
+            .await?;
+        let retained = env.ask::<RetainedBus, _>(None, get, false).await?;
+        assert_eq!(retained, Some(7));
+
+        // This actor never runs, so the first tell fills its mailbox for good.
+        let target = RetainedBus::prepare_with_mailbox(mailbox::bounded(1));
+        let _strong = target.actor_ref().clone();
+        env.register(None, target.actor_ref()).await?;
+        env.tell::<RetainedBus, _>(None, get).await?;
+        env.tell::<RetainedBus, _>(None, get).await?;
+        let error = ask_error().await;
+        assert!(matches!(error, Some(SendError::MailboxFull(_))));
+
+        // Dropping the actor closes its mailbox while a reference remains.
+        drop(target);
+        env.tell::<RetainedBus, _>(None, get).await?;
+        let error = ask_error().await;
+        assert!(matches!(error, Some(SendError::ActorNotRunning(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn asks_lost_after_delivery_return_an_error() -> Result<(), Box<dyn std::error::Error>> {
+        let env = Env::new(ts_keys::NodeState::generate());
+        let target = RetainedBus::prepare();
+        env.register(None, target.actor_ref()).await?;
+        // Even a waiting ask must not be repeated once it was delivered.
+        let get = GetRetained::<u32>::default();
+        let mut ask = pin!(env.ask::<RetainedBus, _>(None, get, true));
+        assert!(poll!(ask.as_mut()).is_pending());
+
+        // The registry works in order, so the ask is in the target's mailbox
+        // once this lookup returns. Dropping the target then discards it.
+        env.lookup::<RetainedBus>(None).await?;
+        assert!(poll!(ask.as_mut()).is_pending());
+        drop(target);
+        assert!(matches!(
+            poll!(ask.as_mut()),
+            Poll::Ready(Err(Error {
+                kind: ErrorKind::ActorGone,
+                ..
+            }))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_lookups_skip_stopped_actors_until_a_new_registration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let env = Env::new(ts_keys::NodeState::generate());
+        // With a strong reference left, the registered weak reference still
+        // upgrades but its mailbox is closed. Without one it is dead.
+        for keep_ref in [true, false] {
+            let stopped = RetainedBus::prepare();
+            env.register(None, stopped.actor_ref()).await?;
+            let _strong = keep_ref.then(|| stopped.actor_ref().clone());
+            drop(stopped);
+
+            let request = Lookup::<RetainedBus>::new(None).wait(true);
+            let mut waiting = env.registry.ask(request).into_future();
+            assert!(poll!(&mut waiting).is_pending());
+            // The registry has handled the waiting lookup once this returns.
+            // Without waiting, a lookup still reports the stale entry.
+            assert!(env.lookup_opt::<RetainedBus>(None).await?.is_some());
+            assert!(poll!(&mut waiting).is_pending(), "keep_ref: {keep_ref}");
+
+            env.register(None, &env.bus).await?;
+            let Poll::Ready(found) = poll!(&mut waiting) else {
+                panic!("the new registration did not wake the lookup");
+            };
+            assert_eq!(found?.map(|aref| aref.id()), Some(env.bus.id()));
+        }
+        Ok(())
     }
 }

@@ -837,15 +837,15 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn pending_dials_check_only_the_matching_route_and_share_a_deadline()
-    -> Result<(), Box<dyn std::error::Error>> {
+    // One active peer with a direct path, which is the next hop for 192.0.2.0/24.
+    async fn routed_peer(
+        env: &Env,
+    ) -> Result<(ActorRef<PathDiscoverer>, ActorRef<PeerPd>), Box<dyn std::error::Error>> {
         use ts_bart::RoutingTable;
         use ts_dataplane::overlay_router::outbound::RouteAction;
 
         use crate::route_updater::{PeerRouteUpdate, PeerRoutesInner};
 
-        let env = Env::new(ts_keys::NodeState::generate());
         let discoverer = PathDiscoverer::spawn(env.clone());
         let active: ActivePeers = Arc::new([PeerId(1)].into());
         discoverer.ask(active).await?;
@@ -861,6 +861,14 @@ mod tests {
         })
         .await?;
         peer.ask(SeedPath).await?;
+        Ok((discoverer, peer))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_dials_check_only_the_matching_route_and_share_a_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let env = Env::new(ts_keys::NodeState::generate());
+        let (discoverer, peer) = routed_peer(&env).await?;
         let paths = async || env.bus.ask(GetRetained::<BestPaths>::default()).await;
         discoverer.ask(DialPending("203.0.113.1".parse()?)).await?;
         tokio::time::sleep(Duration::from_millis(1700)).await;
@@ -874,6 +882,27 @@ mod tests {
         assert!(paths().await?.is_some_and(|p| p.0.len() == 1));
         tokio::time::sleep(Duration::from_millis(750)).await;
         assert!(paths().await?.is_some_and(|p| p.0.is_empty()));
+        discoverer.stop_gracefully().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn registry_survives_a_pending_dial_to_a_stopped_peer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let env = Env::new(ts_keys::NodeState::generate());
+        let (discoverer, peer) = routed_peer(&env).await?;
+        // Let the bus deliver the seeded path to the discoverer.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        // A normal exit is not restarted, and the parent keeps the route.
+        peer.stop_gracefully().await?;
+        peer.wait_for_shutdown().await;
+        let paths = env.bus.ask(GetRetained::<BestPaths>::default()).await?;
+        assert!(paths.is_some_and(|p| p.0.contains_key(&PeerId(1))));
+
+        // The registry handles the lookup after the probe the dial forwarded.
+        discoverer.ask(DialPending("192.0.2.7".parse()?)).await?;
+        assert!(env.lookup::<PathDiscoverer>(None).await.is_ok());
         discoverer.stop_gracefully().await?;
         Ok(())
     }

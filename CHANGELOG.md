@@ -18,6 +18,8 @@ an upstream release and are not officially supported by Tailscale.
 - Fixed (ts_runtime, ts_derp, ts_tunnel, network recovery trial): lost paths are detected sooner. A
   stalled TCP dial rechecks the direct path, outgoing traffic probes a silent relay, and a peer that
   stays silent after data gets a new handshake. Empty keepalives are no longer acknowledged.
+- Fixed (ts_runtime, network recovery trial): messages to a stopped or overloaded internal actor,
+  such as a TCP dial to a peer that just went inactive, no longer stop the whole runtime.
 - Fixed (ts_runtime, network recovery trial): a peer packet received at least 5 seconds after
   connecting to a relay clears the earlier reconnect backoff. Continued outages still back off.
 - Fixed (ts_derp, network recovery trial): a device that only receives now probes the relay once if

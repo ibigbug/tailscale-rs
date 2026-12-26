@@ -256,4 +256,19 @@ mod dial_tests {
         assert!(start.elapsed().is_zero());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn ipv6_url_dials_tcp_and_keeps_host_header_brackets() -> io::Result<()> {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
+        let url = url::Url::parse(&format!("http://{addr}/")).unwrap();
+
+        let conn = dial_tcp(&url).await.unwrap();
+        assert_eq!(conn.peer_addr()?, addr);
+
+        assert_eq!(host_header(&url).unwrap().1, "[::1]");
+        let req = make_upgrade_req(&url, "test", None).unwrap();
+        assert_eq!(req.headers()[HOST], "[::1]");
+        Ok(())
+    }
 }

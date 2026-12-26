@@ -63,5 +63,40 @@ where
 /// If possible, converts the host portion of the given [`Url`] to a [`ServerName`] for establishing
 /// TLS streams.
 pub fn server_name(url: &Url) -> Option<ServerName<'_>> {
-    ServerName::try_from(url.host_str()?).ok()
+    let host = url.host_str()?;
+    // URLs bracket IPv6 literals, but `ServerName` only parses the bare address.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    ServerName::try_from(host).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_name_accepts_bracketed_ipv6_url() {
+        let url = Url::parse("https://[fd00::2]:38591/").unwrap();
+        assert_eq!(url.host_str(), Some("[fd00::2]"));
+        assert!(ServerName::try_from("[fd00::2]").is_err());
+
+        let name = server_name(&url).expect("IPv6 URL host is a valid server name");
+        assert!(matches!(name, ServerName::IpAddress(_)));
+        assert_eq!(name, ServerName::try_from("fd00::2").unwrap());
+    }
+
+    #[test]
+    fn server_name_preserves_ipv4_and_domain() {
+        let url = Url::parse("https://127.0.0.1:38591/").unwrap();
+        let name = server_name(&url).unwrap();
+        assert!(matches!(name, ServerName::IpAddress(_)));
+        assert_eq!(name, ServerName::try_from("127.0.0.1").unwrap());
+
+        let url = Url::parse("https://control.example.com:38591/").unwrap();
+        let name = server_name(&url).unwrap();
+        assert!(matches!(name, ServerName::DnsName(_)));
+        assert_eq!(name, ServerName::try_from("control.example.com").unwrap());
+    }
 }

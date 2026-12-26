@@ -61,6 +61,9 @@ pub struct Netstack {
     /// completion.
     blocked_commands: VecDeque<Request>,
 
+    /// A connection is owned by the stack until its caller takes the reply.
+    connecting: Vec<(SocketHandle, flume::Sender<Response>)>,
+
     /// TCP sockets without an owner that are in the process of being closed/aborted.
     ///
     /// Sockets need to be stepped through the closing states of the TCP state machine even if no
@@ -131,6 +134,7 @@ impl Netstack {
             command_rx: rx,
             config: ns_config,
             blocked_commands: Default::default(),
+            connecting: Vec::new(),
             pending_tcp_closes: Default::default(),
             excessive_pending_warned: false,
             tcp_listeners: Default::default(),
@@ -227,6 +231,12 @@ impl Netstack {
         }: Request,
     ) {
         if resp.is_disconnected() && !complete_if_channel_dropped {
+            // There is no TcpStream to release a pending SYN on cancellation.
+            if let (Command::TcpStream(tcp::stream::Command::Connect { .. }), Some(h)) =
+                (command, handle)
+            {
+                self.socket_set.remove(h);
+            }
             tracing::trace!("caller channel dropped, bail");
             return;
         }
@@ -254,7 +264,17 @@ impl Netstack {
                     tracing::debug!(error = %e, "command error");
                 }
 
-                if let Err(resp) = resp.send(otherwise) {
+                if let Response::TcpStream(tcp::stream::Response::Connected { handle }) = otherwise
+                {
+                    if resp.send(otherwise).is_err() {
+                        self.socket_set
+                            .get_mut::<smoltcp::socket::tcp::Socket>(handle)
+                            .abort();
+                        self.pending_tcp_closes.push(handle);
+                    } else if !resp.is_empty() {
+                        self.connecting.push((handle, resp));
+                    }
+                } else if let Err(resp) = resp.send(otherwise) {
                     tracing::debug!(resp = ?resp.0, "response channel closed");
                 }
             }
@@ -486,6 +506,21 @@ impl Netstack {
     /// Calls [`Netstack::pump_blocked_commands`] and [`Netstack::pump_tcp_accept`].
     #[tracing::instrument(skip_all, level = "trace")]
     fn pump_waiters(&mut self) {
+        // A successful send can still be cancelled before the caller wakes.
+        // Once disconnected the receiver can no longer take a queued reply.
+        self.connecting.retain(|(handle, reply)| {
+            let disconnected = reply.is_disconnected();
+            if reply.is_empty() {
+                return false;
+            }
+            if disconnected {
+                self.socket_set
+                    .get_mut::<smoltcp::socket::tcp::Socket>(*handle)
+                    .abort();
+                self.pending_tcp_closes.push(*handle);
+            }
+            !disconnected
+        });
         // Pump accept first, then commands: blocked commands will have tried to run once, so they
         // will have created any listeners already (i.e. they can't affect the TCP accept loop).
         // Accepts however can unblock waiting commands.
@@ -678,4 +713,80 @@ fn set_loopback<const N: usize>(ips: &mut heapless::Vec<smoltcp::wire::IpCidr, N
     }
 
     true
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use smoltcp::{
+        phy::{Loopback, Medium},
+        time::Instant,
+    };
+
+    use super::*;
+
+    fn connect(stack: &mut Netstack) -> flume::Receiver<Response> {
+        let (resp, rx) = flume::bounded(1);
+        stack.process_one_cmd(Request {
+            command: tcp::stream::Command::Connect {
+                local_endpoint: ([127, 0, 0, 1], 4000).into(),
+                remote_endpoint: ([127, 0, 0, 1], 443).into(),
+            }
+            .into(),
+            handle: None,
+            resp,
+            complete_if_channel_dropped: false,
+        });
+        rx
+    }
+
+    #[test]
+    fn cancelled_connect_stops_retransmitting() {
+        let mut stack = Netstack::new(
+            Config {
+                loopback: true,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        let pending = connect(&mut stack);
+        assert_eq!(stack.socket_set.iter().count(), 1);
+        drop(pending);
+        stack.pump_waiters();
+        assert!(stack.blocked_commands.is_empty());
+        assert_eq!(stack.socket_set.iter().count(), 0);
+    }
+
+    #[test]
+    fn cancelled_queued_reply_releases_an_established_connection() {
+        for consume in [false, true] {
+            let mut stack = Netstack::new(
+                Config {
+                    loopback: true,
+                    ..Default::default()
+                },
+                Instant::ZERO,
+            );
+            let listen = stack.process_tcp_listen(
+                tcp::listen::Command::Listen {
+                    local_endpoint: ([127, 0, 0, 1], 443).into(),
+                },
+                None,
+            );
+            assert!(matches!(listen, Response::TcpListen(_)));
+            let reply = connect(&mut stack);
+            let mut dev = Loopback::new(Medium::Ip);
+            stack.poll_device_io(Instant::ZERO, &mut dev);
+            assert_eq!(stack.connecting.len(), 1);
+            if consume {
+                assert!(matches!(
+                    reply.try_recv(),
+                    Ok(Response::TcpStream(tcp::stream::Response::Connected { .. }))
+                ));
+            }
+            drop(reply);
+            stack.pump_waiters();
+            assert!(stack.connecting.is_empty());
+            assert_eq!(stack.pending_tcp_closes.len(), usize::from(!consume));
+        }
+    }
 }

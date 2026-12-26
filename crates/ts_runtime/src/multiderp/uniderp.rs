@@ -327,14 +327,16 @@ impl Runner {
             match result {
                 Ok(()) => delay = Duration::ZERO,
                 Err(error) => {
-                    if start.elapsed() >= Duration::from_secs(60) {
-                        delay = Duration::ZERO;
-                    }
-                    if delay.is_zero() {
+                    if start.elapsed() >= Duration::from_secs(30) {
+                        // The transport had been healthy. Allow one quick
+                        // reconnect with jitter, then back off as usual.
+                        delay = Duration::from_millis(rand::random_range(100..=300));
+                        tracing::warn!(%error, "DERP interrupted, reconnecting");
+                    } else if delay.is_zero() {
                         delay = Duration::from_secs(1);
                         tracing::warn!(%error, "DERP unavailable, will retry");
                     } else {
-                        delay = (delay * 2).min(Duration::from_secs(30));
+                        delay = (delay * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
                         tracing::debug!(%error, ?delay, "retrying DERP");
                     }
                 }

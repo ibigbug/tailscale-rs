@@ -26,8 +26,10 @@ type DefaultIo = ts_http_util::Upgraded;
 pub type DefaultClient = Client<DefaultIo>;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(2 * frame::KEEP_ALIVE as u64);
-const PROBE_AFTER: Duration = Duration::from_secs(5);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+// Check an active, silent relay before a TCP flow backs off to its
+// 7s and 15s retransmissions. Idle relays still send no probes.
+const PROBE_AFTER: Duration = Duration::from_secs(2);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct Reader<Io> {
@@ -464,6 +466,23 @@ mod tests {
         assert!(matches!(client.recv_one().await,
             Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
         assert_eq!(start.elapsed(), PROBE_TIMEOUT);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_request_detects_a_dead_relay_before_the_seven_second_retry() -> Result<(), Error>
+    {
+        let (io, _remote) = duplex(4096);
+        let client = test_client(io);
+        let key = NodeKeyPair::random().public;
+        let start = Instant::now();
+        for seconds in [0, 1, 3] {
+            tokio::time::sleep_until(start + Duration::from_secs(seconds)).await;
+            client.send_one(key, b"request").await?;
+        }
+        assert!(matches!(client.recv_one().await,
+            Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert!(start.elapsed() < Duration::from_secs(7));
         Ok(())
     }
 

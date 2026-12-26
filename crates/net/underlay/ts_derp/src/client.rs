@@ -153,15 +153,23 @@ where
     pub async fn send_one(&self, node_key: NodePublicKey, msg: &[u8]) -> Result<(), Error> {
         // Only probe on demand. An idle home relay uses the normal keepalive
         // deadline, while a busy one need not wait for two missed keepalives.
-        let probe = self.read_conn.try_lock().is_ok_and(|mut r| {
-            if r.probe.is_none() && r.last_frame.elapsed() >= PROBE_AFTER {
-                r.probe = Some(Instant::now());
-                return true;
-            }
-            false
-        });
-        if probe {
+        let quiet_since = self
+            .read_conn
+            .try_lock()
+            .ok()
+            .filter(|r| r.probe.is_none() && r.last_frame.elapsed() >= PROBE_AFTER)
+            .map(|r| r.last_frame);
+        if let Some(last_frame) = quiet_since {
             self.send_frame(&Ping { payload: [0; 8] }).await?;
+            // Start the timeout only once the ping is out, since a slow write can
+            // outlast it. A frame read meanwhile already proved the relay alive,
+            // and may have been the pong, so then there is nothing to wait for.
+            if let Ok(mut r) = self.read_conn.try_lock()
+                && r.probe.is_none()
+                && r.last_frame == last_frame
+            {
+                r.probe = Some(Instant::now());
+            }
         }
         self.send_frame_with_extra(&frame::SendPacket { dest: node_key }, msg)
             .await
@@ -633,6 +641,67 @@ mod tests {
         assert!(matches!(client.recv_one().await,
             Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
         assert_eq!(start.elapsed(), PROBE_TIMEOUT);
+        Ok(())
+    }
+
+    /// Read the ping and data packet of one `send_one`, letting its writes finish.
+    async fn read_ping_and_data(server: &Client<DuplexStream>) -> Result<(), Error> {
+        let mut reader = server.read_conn.lock().await;
+        for expected in [FrameType::Ping, FrameType::SendPacket] {
+            let frame = reader.frames.next().await.transpose()?;
+            assert_eq!(frame.map(|f| f.get().header.typ), Some(expected));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_ping_write_does_not_use_up_the_probe_timeout() -> Result<(), Error> {
+        // Too small for a ping, so the write lasts until the server reads.
+        let (io, remote) = duplex(8);
+        let client = test_client(io);
+        let server = test_client(remote);
+        tokio::time::sleep(PROBE_AFTER).await;
+
+        let start = Instant::now();
+        let write_time = PROBE_TIMEOUT + Duration::from_secs(1);
+        let round_trip = Duration::from_millis(100);
+        tokio::try_join!(
+            async {
+                // Like the runtime's select loop, read only after sending.
+                client
+                    .send_one(NodeKeyPair::random().public, b"data")
+                    .await?;
+                assert_eq!(start.elapsed(), write_time);
+                client.recv_one().await
+            },
+            async {
+                tokio::time::sleep(write_time).await;
+                read_ping_and_data(&server).await?;
+                tokio::time::sleep(round_trip).await;
+                server.send_frame(&frame::Pong { payload: [0; 8] }).await?;
+                send_data(&server).await
+            }
+        )?;
+        assert_eq!(start.elapsed(), write_time + round_trip);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_read_during_a_slow_ping_write_leaves_no_probe() -> Result<(), Error> {
+        let (io, remote) = duplex(8);
+        let client = test_client(io);
+        let server = test_client(remote);
+        tokio::time::sleep(PROBE_AFTER).await;
+
+        tokio::try_join!(
+            client.send_one(NodeKeyPair::random().public, b"data"),
+            async {
+                tokio::time::sleep(PROBE_TIMEOUT / 2).await;
+                tokio::try_join!(send_data(&server), client.recv_one())?;
+                read_ping_and_data(&server).await
+            }
+        )?;
+        assert!(client.read_conn.lock().await.probe.is_none());
         Ok(())
     }
 

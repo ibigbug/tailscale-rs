@@ -300,9 +300,12 @@ impl PeerPd {
     }
 
     async fn start_probes(&mut self) -> Option<DynEndpoint> {
-        let disco_key = self.disco_key.filter(|_| {
-            !self.coord_endpoints_ctrl.is_empty() && !self.this_node_endpoints.is_empty()
-        });
+        // On platforms without a route monitor (including iOS) the only
+        // advertised endpoint may come from STUN. Losing that observation
+        // says nothing about packets exchanged with a known peer.
+        let disco_key = self
+            .disco_key
+            .filter(|_| !self.coord_endpoints_ctrl.is_empty());
         self.started_probing = disco_key.is_some();
         let best = disco_key.and_then(|_| self.best_path());
         self.tx_lookup.clear();
@@ -312,7 +315,11 @@ impl PeerPd {
 
         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
         // already filtered at reception-time by Endpoint::is_disco_coordinator.
-        for ep in &self.coord_endpoints_ctrl {
+        for ep in self
+            .coord_endpoints_ctrl
+            .iter()
+            .filter(|_| !self.this_node_endpoints.is_empty())
+        {
             let cmm_pkt = Disco::mk_pkt::<CallMeMaybe>(
                 CallMeMaybe::size_for_endpoint_count(self.this_node_endpoints.len()),
                 &self.env.keys.disco_keys,
@@ -558,7 +565,7 @@ impl Message<NewEndpoints> for PeerPd {
     async fn handle(&mut self, msg: NewEndpoints, _ctx: &mut Context<Self, Self::Reply>) {
         self.this_node_endpoints = msg.0;
 
-        if !self.started_probing || self.this_node_endpoints.is_empty() {
+        if !self.started_probing {
             self.start_probes().await;
         }
     }
@@ -679,7 +686,16 @@ mod tests {
         assert!(path().await?.is_some());
 
         peer.this_node_endpoints = Arc::default();
+        peer.endpoints_ctrl.insert(endpoint(1));
         peer.current_probes.insert(endpoint(1), good(10));
+        peer.start_probes().await;
+        assert!(path().await?.is_some());
+        assert!(peer.started_probing);
+        assert!(matches!(
+            peer.current_probes.get(&endpoint(1)),
+            Some(ProbeState::InFlight { .. })
+        ));
+        peer.disco_key = None;
         peer.start_probes().await;
         assert!(path().await?.is_none());
         assert!(!peer.started_probing);

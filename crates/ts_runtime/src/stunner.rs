@@ -30,9 +30,7 @@ impl Stunner {
         // one unreachable region cannot hide working ones further down.
         for _ in 0..self.servers.len().min(3) {
             let server = self.servers[0];
-            if let Ok(Some(addr)) =
-                tokio::time::timeout(Duration::from_secs(3), self.stun_once(server)).await
-            {
+            if let Some(addr) = self.stun_once(server).await {
                 self.report(Some(addr)).await;
                 return;
             }
@@ -57,12 +55,16 @@ impl Stunner {
         let (tx, rx) = oneshot::channel();
         let env = self.env.clone();
 
-        // Intentionally don't supervise this actor: we're using it as a task that can listen to the
-        // bus. We want it to be destroyed when the aref drops (if this function times out in
-        // `try_stun`).
-        let _aref = StunRoundtripper::spawn((ep, tx, env));
-
-        let (ep, _rxed_inst) = rx.await.ok()?;
+        // The retained bus holds a strong recipient, so dropping our
+        // ActorRef alone cannot release a request that never gets a reply.
+        let probe = StunRoundtripper::spawn((ep, tx, env));
+        let outcome = tokio::time::timeout(Duration::from_secs(3), rx).await;
+        if outcome.is_err() {
+            probe.kill();
+        }
+        let unsubscribe = crate::retained_bus::Unregister::<IncomingStunMsg>::new(probe.id());
+        let _ = self.env.bus.tell(unsubscribe).await;
+        let (ep, _) = outcome.ok()?.ok()?;
         Some(ep)
     }
 }

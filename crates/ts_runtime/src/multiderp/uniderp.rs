@@ -1,7 +1,4 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 use futures::FutureExt;
 use kameo::{
@@ -10,13 +7,15 @@ use kameo::{
     message::{Context, Message, StreamMessage},
 };
 use smol_str::SmolStr;
-use tokio::sync::{Mutex, watch};
+use tokio::{
+    sync::{Mutex, watch},
+    time::{Instant, sleep, timeout},
+};
 use ts_control::DerpRegion;
 use ts_dataplane::async_tokio::{FromUnderlay, Rx, ToUnderlay, Tx};
 use ts_derp::RegionId;
 use ts_keys::NodeKeyPair;
-use ts_packet::PacketMut;
-use ts_transport::{BatchRecvIter, DynEndpoint, UnderlayTransport, UnderlayTransportId};
+use ts_transport::{BatchRecvIter, UnderlayTransport, UnderlayTransportId};
 
 use crate::{
     Task,
@@ -69,8 +68,12 @@ impl Uniderp {
 }
 
 async fn start_runner(mut runner: Runner) {
-    if let Err(e) = runner.run().await {
-        tracing::error!(error = %e, region_id = %runner.region_id, "running derp client");
+    let region = runner.region.clone();
+    let keys = runner.keys.clone();
+    let to_dataplane = runner.to_dataplane.clone();
+    tokio::select! {
+        _ = to_dataplane.closed() => (),
+        _ = runner.run(|| ts_derp::DefaultClient::connect(&region.servers, &keys)) => (),
     }
 }
 
@@ -130,6 +133,7 @@ impl kameo::Actor for Uniderp {
         _: WeakActorRef<Self>,
         _: ActorStopReason,
     ) -> Result<(), Self::Error> {
+        let _ = self.task.stop_gracefully().await;
         self.env
             .tell::<Multiderp, _>(
                 None,
@@ -182,7 +186,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
                         self.runner_state.region = region;
 
                         self.task.unlink(ctx.actor_ref()).await;
-                        self.task.stop_gracefully().await.unwrap();
+                        let _ = self.task.stop_gracefully().await;
                         self.task
                             .wait_for_shutdown_with_result(|e| {
                                 if let Err(e) = e {
@@ -223,60 +227,92 @@ impl Runner {
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
 
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
-    async fn run(&mut self) -> Result<(), ts_derp::Error> {
+    async fn run<T, F>(&mut self, connect: impl Fn() -> F)
+    where
+        T: UnderlayTransport<Error = ts_derp::Error>,
+        F: Future<Output = Result<T, ts_derp::Error>> + Send,
+    {
+        let queue = self.from_dataplane.clone();
+        let mut packets = queue.lock().await;
+        let mut delay = Duration::ZERO;
+
         loop {
-            let pending = self.wait_for_activity().await;
-            let transport = self.connect(pending).await?;
-            self.run_transport(transport).await?;
-        }
-    }
+            let mut pending = None;
+            if !delay.is_zero() {
+                // This is an unbounded datagram queue. During an outage, keep
+                // only the latest batch instead of replaying a stale backlog.
+                let retry = sleep(delay);
+                tokio::pin!(retry);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut retry => break,
+                        next = packets.recv() => {
+                            let Some(batch) = next else { return };
+                            pending = Some(batch);
+                        }
+                    }
+                }
+            }
+            while pending.is_none() && !*self.home_derp_rx.borrow_and_update() {
+                tokio::select! {
+                    changed = self.home_derp_rx.changed() => if changed.is_err() {return},
+                    next = packets.recv() => {
+                        let Some(batch) = next else {return};
+                        pending = Some(batch);
+                    }
+                }
+            }
+            if packets.is_closed() || self.home_derp_rx.has_changed().is_err() {
+                return;
+            }
 
-    #[tracing::instrument(skip_all, level = "trace")]
-    async fn wait_for_activity(&mut self) -> Option<(DynEndpoint, Vec<PacketMut>)> {
-        tracing::trace!("waiting for packet activity or for this to become home derp");
+            let start = Instant::now();
+            let result = async {
+                let transport =
+                    timeout(Duration::from_secs(20), connect())
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "DERP connect stalled",
+                            )
+                        })??;
+                if let Some(batch) = pending {
+                    transport.send([batch]).await?;
+                }
+                if !delay.is_zero() {
+                    tracing::info!("DERP reconnected");
+                }
+                self.run_transport(transport, &mut packets).await
+            }
+            .await;
 
-        let mut from_dataplane = self.from_dataplane.lock().await;
-
-        while !*self.home_derp_rx.borrow_and_update() {
-            tokio::select! {
-                _ = self.home_derp_rx.changed() => {
-                    tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
-                },
-
-                from_net = from_dataplane.recv() => {
-                    tracing::trace!("received packet to send");
-                    return from_net;
+            match result {
+                Ok(()) => delay = Duration::ZERO,
+                Err(error) => {
+                    if start.elapsed() >= Duration::from_secs(60) {
+                        delay = Duration::ZERO;
+                    }
+                    if delay.is_zero() {
+                        delay = Duration::from_secs(1);
+                        tracing::warn!(%error, "DERP unavailable, will retry");
+                    } else {
+                        delay = (delay * 2).min(Duration::from_secs(30));
+                        tracing::debug!(%error, ?delay, "retrying DERP");
+                    }
                 }
             }
         }
-
-        None
-    }
-
-    #[tracing::instrument(skip_all, level = "trace")]
-    async fn connect(
-        &self,
-        pending: Option<(DynEndpoint, Vec<PacketMut>)>,
-    ) -> Result<impl UnderlayTransport<Error = ts_derp::Error> + 'static, ts_derp::Error> {
-        tracing::trace!("establishing derp connection");
-
-        let transport = ts_derp::DefaultClient::connect(&self.region.servers, &self.keys).await?;
-
-        if let Some((info, pending)) = pending {
-            tracing::trace!("sending queued packet");
-            transport.send([(info, pending)]).await?;
-        }
-
-        Ok(transport)
     }
 
     #[tracing::instrument(skip_all, fields(transport_id = ?self.transport_id), level = "trace")]
     async fn run_transport(
         &mut self,
         transport: impl UnderlayTransport<Error = ts_derp::Error>,
+        from_dataplane: &mut Rx<ToUnderlay>,
     ) -> Result<(), ts_derp::Error> {
         let mut last_activity = Instant::now();
-        let mut from_dataplane = self.from_dataplane.lock().await;
 
         loop {
             let span = tracing::trace_span!("derp_loop");
@@ -296,7 +332,7 @@ impl Runner {
 
                         let Ok(()) = self.to_dataplane.send((self.transport_id, ep, pkts)) else {
                             tracing::error!(parent: &span, "underlay receive channel closed");
-                            break;
+                            return Ok(());
                         };
                     }
                 },
@@ -321,8 +357,8 @@ impl Runner {
                     }
                 },
 
-                _ = self.home_derp_rx.changed() => {
-                    tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
+                changed = self.home_derp_rx.changed() => {
+                    if changed.is_err() {return Ok(())}
                 },
             }
         }
@@ -331,7 +367,68 @@ impl Runner {
 
 async fn option_timeout(duration: Option<Instant>) {
     match duration {
-        Some(dur) => tokio::time::sleep_until(dur.into()).await,
+        Some(dur) => tokio::time::sleep_until(dur).await,
         None => core::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use tokio::sync::mpsc::unbounded_channel;
+    use ts_transport::DynEndpoint;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_is_bounded_and_stops_with_the_dataplane()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (home, home_derp_rx) = watch::channel(false);
+        let (to_dataplane, _replies) = unbounded_channel();
+        let (outbound, from_dataplane) = unbounded_channel();
+        let (attempts, mut times) = unbounded_channel();
+        let mut runner = Runner {
+            region_id: RegionId(NonZeroU32::MIN),
+            region: DerpRegion {
+                info: ts_derp::RegionInfo {
+                    name: "test".into(),
+                    code: "test".into(),
+                    no_measure_no_home: false,
+                },
+                servers: Vec::new(),
+            },
+            transport_id: UnderlayTransportId(1),
+            home_derp_rx,
+            to_dataplane,
+            from_dataplane: Arc::new(Mutex::new(from_dataplane)),
+            keys: NodeKeyPair::random(),
+        };
+        let endpoint = DynEndpoint::derp(runner.keys.public);
+        let queue = runner.from_dataplane.clone();
+        let task = tokio::spawn(async move {
+            runner
+                .run(|| {
+                    let _ = attempts.send(Instant::now());
+                    std::future::ready(Err::<ts_derp::DefaultClient, _>(ts_derp::Error::Http))
+                })
+                .await
+        });
+        sleep(Duration::from_secs(60)).await;
+        assert!(times.is_empty());
+        home.send(true)?;
+        let start = Instant::now();
+        for secs in [0, 1, 3, 7, 15, 31, 61, 91] {
+            assert_eq!(times.recv().await, Some(start + Duration::from_secs(secs)));
+        }
+        for _ in 0..1024 {
+            outbound.send((endpoint.clone(), Vec::new()))?;
+        }
+        sleep(Duration::from_secs(1)).await;
+        assert!(times.is_empty());
+        drop(outbound);
+        timeout(Duration::from_millis(10), task).await??;
+        assert!(queue.lock().await.is_empty());
+        Ok(())
     }
 }

@@ -245,11 +245,27 @@ impl Client<DefaultIo> {
         region: impl IntoIterator<Item = &'c ServerConnInfo>,
         node_keypair: &NodeKeyPair,
     ) -> Result<Self, Error> {
-        let conn = connect(region).await?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "no DERP server available")
-        })?;
-
-        Client::handshake(conn, node_keypair).await
+        // A server that accepts TCP but never completes the upgrade must not
+        // consume the entire region's connection budget on every retry.
+        let mut error =
+            io::Error::new(io::ErrorKind::NotConnected, "no DERP server available").into();
+        for server in region {
+            let attempt = async {
+                let Some(conn) = connect([server]).await? else {
+                    return Ok(None);
+                };
+                Client::handshake(conn, node_keypair).await.map(Some)
+            };
+            match timeout(Duration::from_secs(5), attempt).await {
+                Ok(Ok(Some(client))) => return Ok(client),
+                Ok(Ok(None)) => continue,
+                Ok(Err(e)) => error = e,
+                Err(_) => {
+                    error = io::Error::new(io::ErrorKind::TimedOut, "DERP dial stalled").into()
+                }
+            }
+        }
+        Err(error)
     }
 }
 

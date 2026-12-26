@@ -246,6 +246,8 @@ struct Runner {
 
 impl Runner {
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Peer data arriving this long after connecting clears the old backoff.
+    const STABLE_AFTER: Duration = Duration::from_secs(5);
 
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
     async fn run<T, F>(&mut self, connect: impl Fn() -> F)
@@ -320,7 +322,8 @@ impl Runner {
                 if !delay.is_zero() {
                     tracing::info!("DERP reconnected");
                 }
-                self.run_transport(transport, &mut packets).await
+                self.run_transport(transport, &mut packets, &mut delay)
+                    .await
             }
             .await;
 
@@ -349,8 +352,10 @@ impl Runner {
         &mut self,
         transport: impl UnderlayTransport<Error = ts_derp::Error>,
         from_dataplane: &mut Rx<ToUnderlay>,
+        delay: &mut Duration,
     ) -> Result<(), ts_derp::Error> {
-        let mut last_activity = Instant::now();
+        let connected = Instant::now();
+        let mut last_activity = connected;
 
         loop {
             let span = tracing::trace_span!("derp_loop");
@@ -364,6 +369,12 @@ impl Runner {
 
                     for ret in from_derp.batch_iter() {
                         let (ep, pkts) = ret?;
+                        // The relay really works, so the next outage starts a
+                        // new backoff. A handshake, or data just after it, is
+                        // not enough: a flapping relay must keep backing off.
+                        if last_activity - connected >= Self::STABLE_AFTER {
+                            *delay = Duration::ZERO;
+                        }
                         let pkts = pkts.into_iter().collect::<Vec<_>>();
 
                         tracing::trace!(parent: &span, ?ep, len = pkts.len(), "packets from derp server");
@@ -415,18 +426,38 @@ mod tests {
     use std::num::NonZeroU32;
 
     use tokio::sync::mpsc::unbounded_channel;
-    use ts_transport::DynEndpoint;
+    use ts_packet::PacketMut;
+    use ts_transport::{BatchSendIter, DynEndpoint};
 
     use super::*;
 
-    #[tokio::test(start_paused = true)]
-    async fn retry_is_bounded_and_stops_with_the_dataplane()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (home, home_derp_rx) = watch::channel(false);
-        let (to_dataplane, _replies) = unbounded_channel();
-        let (outbound, from_dataplane) = unbounded_channel();
-        let (attempts, mut times) = unbounded_channel();
-        let mut runner = Runner {
+    /// Delivers one peer batch at the given time, then fails.
+    struct FakeRelay(Instant);
+
+    impl UnderlayTransport for FakeRelay {
+        type Error = ts_derp::Error;
+
+        async fn send(&self, _: impl BatchSendIter) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        async fn recv(&self) -> impl BatchRecvIter<Error = Self::Error> {
+            [if Instant::now() < self.0 {
+                tokio::time::sleep_until(self.0).await;
+                let peer = ts_keys::NodePublicKey::from_bytes([0; 32]);
+                Ok((DynEndpoint::derp(peer), [PacketMut::new(1)]))
+            } else {
+                Err(ts_derp::Error::Http)
+            }]
+        }
+    }
+
+    fn test_runner(
+        home_derp_rx: watch::Receiver<bool>,
+        to_dataplane: Tx<FromUnderlay>,
+        from_dataplane: Rx<ToUnderlay>,
+    ) -> Runner {
+        Runner {
             region_id: RegionId(NonZeroU32::MIN),
             region: DerpRegion {
                 info: ts_derp::RegionInfo {
@@ -442,7 +473,52 @@ mod tests {
             to_dataplane,
             from_dataplane: Arc::new(Mutex::new(from_dataplane)),
             keys: NodeKeyPair::random(),
-        };
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_stable_connection_clears_the_backoff() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_home, home_derp_rx) = watch::channel(true);
+        let (to_dataplane, _replies) = unbounded_channel();
+        let (outbound, from_dataplane) = unbounded_channel();
+        let (attempts, mut times) = unbounded_channel();
+        let mut runner = test_runner(home_derp_rx, to_dataplane, from_dataplane);
+        let start = Instant::now();
+        let task = tokio::spawn(async move {
+            runner
+                .run(|| {
+                    let now = Instant::now();
+                    let _ = attempts.send(now);
+                    // Connections made at these times last this many seconds.
+                    let uptime = match (now - start).as_secs() {
+                        15 => 16,
+                        62 => 0,
+                        92 => 1,
+                        _ => return std::future::ready(Err(ts_derp::Error::Http)),
+                    };
+                    std::future::ready(Ok(FakeRelay(now + Duration::from_secs(uptime))))
+                })
+                .await
+        });
+        // The link is up from 15 to 31, then retries restart at 1 second. The
+        // connections at 62 and 92 are too short to clear the backoff.
+        for secs in [0, 1, 3, 7, 15, 32, 34, 38, 46, 62, 92, 123] {
+            assert_eq!(times.recv().await, Some(start + Duration::from_secs(secs)));
+        }
+        drop(outbound);
+        timeout(Duration::from_millis(10), task).await??;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_is_bounded_and_stops_with_the_dataplane()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (home, home_derp_rx) = watch::channel(false);
+        let (to_dataplane, _replies) = unbounded_channel();
+        let (outbound, from_dataplane) = unbounded_channel();
+        let (attempts, mut times) = unbounded_channel();
+        let mut runner = test_runner(home_derp_rx, to_dataplane, from_dataplane);
         let endpoint = DynEndpoint::derp(runner.keys.public);
         let queue = runner.from_dataplane.clone();
         let changed = runner.network_changed.clone();

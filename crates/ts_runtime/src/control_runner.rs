@@ -5,8 +5,8 @@ use futures::StreamExt;
 use kameo::{
     actor::{ActorRef, Spawn, WeakActorRef},
     message::{Context, StreamMessage},
-    prelude::{Message, ReplySender},
-    reply::{BoxReplySender, DelegatedReply},
+    prelude::Message,
+    reply::DelegatedReply,
     supervision::RestartPolicy,
 };
 use tokio::{
@@ -23,7 +23,7 @@ use crate::{
     Task,
     derp_latency::{self, DerpLatencyMeasurer},
     direct,
-    env::Env,
+    env::{Env, Waiters},
     kv,
 };
 
@@ -124,13 +124,13 @@ impl kameo::Actor for ControlRunner {
 
         Ok(Self {
             auth: None,
-            pending_auth_requests: Waiters::new(),
+            pending_auth_requests: Waiters::default(),
             env: params.env,
             endpoints,
             self_node: None,
-            pending_ipv4: Waiters::new(),
-            pending_ipv6: Waiters::new(),
-            pending_node: Waiters::new(),
+            pending_ipv4: Waiters::default(),
+            pending_ipv6: Waiters::default(),
+            pending_node: Waiters::default(),
         })
     }
 }
@@ -151,7 +151,7 @@ impl ControlRunner {
             return ctx.reply(None);
         }
         let (deleg, replier) = ctx.reply_sender();
-        self.pending_ipv4.add(replier);
+        self.pending_ipv4.add((), replier);
         deleg
     }
 
@@ -169,7 +169,7 @@ impl ControlRunner {
             return ctx.reply(None);
         }
         let (deleg, replier) = ctx.reply_sender();
-        self.pending_ipv6.add(replier);
+        self.pending_ipv6.add((), replier);
         deleg
     }
 
@@ -187,7 +187,7 @@ impl ControlRunner {
             return ctx.reply(None);
         }
         let (deleg, replier) = ctx.reply_sender();
-        self.pending_node.add(replier);
+        self.pending_node.add((), replier);
         deleg
     }
 
@@ -201,7 +201,7 @@ impl ControlRunner {
             return ctx.reply(auth.clone());
         }
         let (deleg, replier) = ctx.reply_sender();
-        self.pending_auth_requests.add(replier);
+        self.pending_auth_requests.add((), replier);
         deleg
     }
 }
@@ -408,30 +408,6 @@ impl Message<AuthResponse> for ControlRunner {
     }
 }
 
-// ReplySender does not expose cancellation. Keep its underlying channel
-// with a typed boundary so a stream of timed-out calls while offline only
-// retains live waiters and at most the last batch of cancelled requests.
-struct Waiters<T>(Vec<BoxReplySender>, std::marker::PhantomData<fn(T)>);
-
-impl<T: kameo::Reply<Ok = T> + Clone> Waiters<T> {
-    fn new() -> Self {
-        Self(Vec::new(), std::marker::PhantomData)
-    }
-
-    fn add(&mut self, sender: Option<ReplySender<T>>) {
-        self.0.retain(|tx| !tx.is_closed());
-        if let Some(tx) = sender {
-            self.0.push(tx.boxed());
-        }
-    }
-
-    fn send(&mut self, value: &T) {
-        for tx in self.0.drain(..) {
-            drop(tx.send(Ok(Box::new(value.clone()))));
-        }
-    }
-}
-
 impl Message<Arc<StateUpdate>> for ControlRunner {
     type Reply = ();
 
@@ -475,9 +451,7 @@ impl Message<Arc<StateUpdate>> for ControlRunner {
                 .send(&Some(node.tailnet_address.ipv4.addr()));
             self.pending_ipv6
                 .send(&Some(node.tailnet_address.ipv6.addr()));
-            if !self.pending_node.0.is_empty() {
-                self.pending_node.send(&Some(node.clone()));
-            }
+            self.pending_node.respond(|()| Some(node.clone()));
         }
     }
 }
@@ -568,7 +542,7 @@ mod tests {
     impl Message<PendingCount> for ControlRunner {
         type Reply = usize;
         async fn handle(&mut self, _: PendingCount, _: &mut Context<Self, Self::Reply>) -> usize {
-            self.pending_ipv4.0.len() + self.pending_auth_requests.0.len()
+            self.pending_ipv4.len() + self.pending_auth_requests.len()
         }
     }
 

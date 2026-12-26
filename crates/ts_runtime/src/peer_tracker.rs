@@ -12,18 +12,21 @@ use std::{
 use kameo::{
     actor::ActorRef,
     message::{Context, Message},
-    reply::ReplySender,
 };
 use ts_bart::RoutingTable;
 use ts_control::Node;
 use ts_transport::PeerId;
 
-use crate::{Error, env::Env, kv};
+use crate::{
+    Error,
+    env::{Env, Waiters},
+    kv,
+};
 
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
     seen_state_update: bool,
-    pending_requests: Vec<Pending>,
+    pending_requests: Pending,
     env: Env,
 }
 
@@ -77,10 +80,11 @@ impl kameo::Actor for PeerTracker {
     }
 }
 
-enum Pending {
-    PeerByName(PeerByName, ReplySender<Option<Node>>),
-    AcceptedRoute(PeerByAcceptedRoute, ReplySender<Vec<Node>>),
-    TailnetIp(PeerByTailnetIp, ReplySender<Option<Node>>),
+#[derive(Default)]
+struct Pending {
+    names: Waiters<Option<Node>, String>,
+    routes: Waiters<Vec<Node>, IpAddr>,
+    ips: Waiters<Option<Node>, IpAddr>,
 }
 
 // For messages with arguments, a struct is generated with the args as fields. They aren't
@@ -111,8 +115,7 @@ mod msg_impl {
             if !self.seen_state_update {
                 tracing::debug!(query = name, "no peer state seen yet, queueing request");
 
-                self.pending_requests
-                    .push(Pending::PeerByName(PeerByName { name }, sender));
+                self.pending_requests.names.add(name, Some(sender));
 
                 return deleg;
             }
@@ -148,8 +151,7 @@ mod msg_impl {
             if !self.seen_state_update {
                 tracing::debug!(query = %ip, "no peer state seen yet, queueing request");
 
-                self.pending_requests
-                    .push(Pending::AcceptedRoute(PeerByAcceptedRoute { ip }, sender));
+                self.pending_requests.routes.add(ip, Some(sender));
 
                 return deleg;
             }
@@ -172,8 +174,7 @@ mod msg_impl {
             if !self.seen_state_update {
                 tracing::debug!(query = %ip, "no peer state seen yet, queueing request");
 
-                self.pending_requests
-                    .push(Pending::TailnetIp(PeerByTailnetIp { ip }, sender));
+                self.pending_requests.ips.add(ip, Some(sender));
 
                 return deleg;
             }
@@ -326,25 +327,45 @@ impl PeerTracker {
 
         self.seen_state_update = true;
 
-        if !self.pending_requests.is_empty() {
-            tracing::debug!(
-                n_pending = self.pending_requests.len(),
-                "state update received, servicing pending requests"
+        let mut pending = core::mem::take(&mut self.pending_requests);
+        pending.names.respond(|name| self.peer_by_name_opt(&name));
+        pending.ips.respond(|ip| self.peer_by_tailnet_ip_opt(ip));
+        pending.routes.respond(|ip| self.get_route(ip.into()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use kameo::actor::Spawn;
+
+    use super::*;
+
+    struct PendingCount;
+    impl Message<PendingCount> for PeerTracker {
+        type Reply = usize;
+        async fn handle(&mut self, _: PendingCount, _: &mut Context<Self, Self::Reply>) -> usize {
+            self.pending_requests.names.len()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_name_lookups_do_not_build_up_while_offline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let actor = PeerTracker::spawn(Env::new(ts_keys::NodeState::generate()));
+        for _ in 0..32 {
+            let query = PeerByName {
+                name: "test-peer".into(),
+            };
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), actor.ask(query).send())
+                    .await
+                    .is_err()
             );
         }
-
-        for req in core::mem::take(&mut self.pending_requests) {
-            match req {
-                Pending::PeerByName(PeerByName { name }, reply) => {
-                    reply.send(self.peer_by_name_opt(&name));
-                }
-                Pending::TailnetIp(PeerByTailnetIp { ip }, reply) => {
-                    reply.send(self.peer_by_tailnet_ip_opt(ip));
-                }
-                Pending::AcceptedRoute(PeerByAcceptedRoute { ip }, reply) => {
-                    reply.send(self.get_route(ip.into()));
-                }
-            }
-        }
+        assert_eq!(actor.ask(PendingCount).await?, 1);
+        actor.stop_gracefully().await?;
+        Ok(())
     }
 }

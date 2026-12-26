@@ -6,7 +6,7 @@ use kameo::{
     actor::{ActorRef, Spawn, WeakActorRef},
     error::SendError,
     message::{Context, Message},
-    reply::ForwardedReply,
+    reply::{BoxReplySender, ForwardedReply, ReplySender},
 };
 use kameo_actors::scheduler::Scheduler;
 use smol_str::SmolStr;
@@ -275,3 +275,48 @@ impl Env {
 
 pub type RegForwarded<A, M> =
     ForwardedReply<Forward<A, M>, registry::RegistryForward<M, <A as Message<M>>::Reply>>;
+
+// ReplySender does not expose cancellation. Keep its underlying channel
+// with a typed boundary, so calls cancelled while offline can be removed
+// even when the first netmap never arrives.
+pub(crate) struct Waiters<T, Q = ()> {
+    pending: Vec<(Q, BoxReplySender)>,
+    reply: std::marker::PhantomData<fn(T)>,
+}
+
+impl<T, Q> Default for Waiters<T, Q> {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            reply: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<T: Reply<Ok = T>, Q> Waiters<T, Q> {
+    pub(crate) fn add(&mut self, query: Q, sender: Option<ReplySender<T>>) {
+        self.pending.retain(|(_, tx)| !tx.is_closed());
+        if let Some(tx) = sender {
+            self.pending.push((query, tx.boxed()));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(crate) fn respond(&mut self, answer: impl Fn(Q) -> T) {
+        for (query, tx) in self.pending.drain(..) {
+            if !tx.is_closed() {
+                drop(tx.send(Ok(Box::new(answer(query)))));
+            }
+        }
+    }
+}
+
+impl<T: Reply<Ok = T> + Clone> Waiters<T> {
+    pub(crate) fn send(&mut self, value: &T) {
+        self.respond(|()| value.clone());
+    }
+}

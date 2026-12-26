@@ -300,7 +300,7 @@ impl Device {
             .ask(ts_runtime::Ipv4)
             .await
             .map_err(ts_runtime::Error::from)?
-            .ok_or(Error::Internal(InternalErrorKind::Actor))
+            .ok_or(Error::AuthKeyRejected)
     }
 
     /// Get this [`Device`]'s IPv6 tailnet address.
@@ -309,7 +309,7 @@ impl Device {
             .ask(ts_runtime::Ipv6)
             .await
             .map_err(ts_runtime::Error::from)?
-            .ok_or(Error::Internal(InternalErrorKind::Actor))
+            .ok_or(Error::AuthKeyRejected)
     }
 
     /// Bind a UDP socket to the specified [`SocketAddr`].
@@ -352,7 +352,7 @@ impl Device {
             .ask(ts_runtime::SelfNode)
             .await
             .map_err(ts_runtime::Error::from)?
-            .ok_or(Error::Internal(InternalErrorKind::Actor))
+            .ok_or(Error::AuthKeyRejected)
     }
 
     /// Look up a peer by name.

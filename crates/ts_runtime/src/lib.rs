@@ -175,6 +175,10 @@ macro_rules! forward {
 
 forward!(NetstackActor, netstack_actor::GetChannel);
 forward!(
+    path_discoverer::PathDiscoverer,
+    path_discoverer::DialPending
+);
+forward!(
     ControlRunner,
     control_runner::Ipv4,
     control_runner::Ipv6,

@@ -23,6 +23,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    net::IpAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -170,6 +171,40 @@ impl Message<PeerBestPath> for PathDiscoverer {
     }
 }
 
+/// A pending TCP dial may need an earlier path check for its next hop.
+pub struct DialPending(pub IpAddr);
+
+impl Message<DialPending> for PathDiscoverer {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: DialPending, _: &mut Context<Self, Self::Reply>) {
+        use ts_bart::RoutingTable;
+        use ts_dataplane::overlay_router::outbound::RouteAction;
+
+        use crate::{retained_bus::GetRetained, route_updater::PeerRouteUpdate};
+
+        // Use the actual route including subnet routers. Never wake idle
+        // peers or probe peers already using a relay.
+        if self.best_paths.is_empty() {
+            return;
+        }
+        let routes = self
+            .env
+            .bus
+            .ask(GetRetained::<PeerRouteUpdate>::default())
+            .await;
+        if let Ok(Some(routes)) = routes
+            && let Some(RouteAction::Wireguard(id)) = routes.inner.overlay_out_routes.lookup(msg.0)
+            && self.best_paths.contains_key(id)
+        {
+            let _ = self
+                .env
+                .tell::<PeerPd, _>(Some(PeerPd::actor_name(*id)), ScheduleProbe::Dial)
+                .await;
+        }
+    }
+}
+
 type TxId = [u8; 12];
 
 const PROBE_PERIOD: Duration = Duration::from_millis(5_000);
@@ -219,6 +254,7 @@ struct PeerPd {
     // While falling back to a relay, publish the first confirmed path
     // immediately. The next full round can still select a faster one.
     using_direct: bool,
+    last_dial_probe: Option<tokio::time::Instant>,
 
     /// Records for current-generation probes (in-flight, or newly succeeded).
     current_probes: HashMap<DynEndpoint, ProbeState>,
@@ -263,6 +299,7 @@ impl PeerPd {
             peer_id,
             started_probing: false,
             using_direct: false,
+            last_dial_probe: None,
             this_node_endpoints: Default::default(),
             disco_key: Default::default(),
             tx_lookup: Default::default(),
@@ -427,9 +464,12 @@ impl PeerPd {
     }
 }
 
-/// Periodic maintenance message triggering probes.
+/// Start a discovery round.
 #[derive(Clone, Copy)]
-struct ScheduleProbe;
+enum ScheduleProbe {
+    Periodic,
+    Dial,
+}
 
 impl kameo::Actor for PeerPd {
     type Args = (Env, PeerId);
@@ -446,7 +486,7 @@ impl kameo::Actor for PeerPd {
 
         env.scheduler
             .ask(
-                SetInterval::new(slf.downgrade(), PROBE_PERIOD, ScheduleProbe)
+                SetInterval::new(slf.downgrade(), PROBE_PERIOD, ScheduleProbe::Periodic)
                     .set_missed_tick_behaviour(MissedTickBehavior::Skip),
             )
             .send()
@@ -461,7 +501,21 @@ impl kameo::Actor for PeerPd {
 impl Message<ScheduleProbe> for PeerPd {
     type Reply = ();
 
-    async fn handle(&mut self, _: ScheduleProbe, ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, probe: ScheduleProbe, ctx: &mut Context<Self, Self::Reply>) {
+        // Coalesce parallel dials and avoid resetting either probe's
+        // deadline when the periodic round falls inside a dial check.
+        if self
+            .last_dial_probe
+            .is_some_and(|sent| sent.elapsed() < Duration::from_millis(1600))
+        {
+            return;
+        }
+        if matches!(probe, ScheduleProbe::Dial) {
+            if !self.using_direct || self.best_path().is_none() {
+                return;
+            }
+            self.last_dial_probe = Some(tokio::time::Instant::now());
+        }
         self.gc_seen_endpoints();
         let Some(ep) = self.start_probes().await else {
             return;
@@ -739,6 +793,7 @@ mod tests {
                     transport: UnderlayTransportId(1),
                 },
             );
+            self.publish_path(self.best_path()).await;
         }
     }
 
@@ -764,7 +819,7 @@ mod tests {
             .lookup::<PeerPd>(Some(PeerPd::actor_name(PeerId(1))))
             .await?;
         peer.ask(SeedPath).await?;
-        peer.ask(ScheduleProbe).await?;
+        peer.ask(ScheduleProbe::Periodic).await?;
         let paths = async || env.bus.ask(GetRetained::<BestPaths>::default()).await;
         tokio::time::sleep(Duration::from_millis(850)).await;
         assert!(paths().await?.is_some_and(|p| p.0.len() == 1));
@@ -772,12 +827,53 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(800)).await;
         assert!(paths().await?.is_some_and(|p| p.0.len() == 1));
 
-        peer.ask(ScheduleProbe).await?;
+        peer.ask(ScheduleProbe::Periodic).await?;
         tokio::time::sleep(Duration::from_millis(1600)).await;
         assert!(paths().await?.is_some_and(|p| p.0.is_empty()));
         peer.ask(ConfirmPath).await?;
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert!(paths().await?.is_some_and(|p| p.0.len() == 1));
+        discoverer.stop_gracefully().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_dials_check_only_the_matching_route_and_share_a_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ts_bart::RoutingTable;
+        use ts_dataplane::overlay_router::outbound::RouteAction;
+
+        use crate::route_updater::{PeerRouteUpdate, PeerRoutesInner};
+
+        let env = Env::new(ts_keys::NodeState::generate());
+        let discoverer = PathDiscoverer::spawn(env.clone());
+        let active: ActivePeers = Arc::new([PeerId(1)].into());
+        discoverer.ask(active).await?;
+        let peer = env
+            .lookup::<PeerPd>(Some(PeerPd::actor_name(PeerId(1))))
+            .await?;
+        let mut routes = PeerRoutesInner::default();
+        routes
+            .overlay_out_routes
+            .insert("192.0.2.0/24".parse()?, RouteAction::Wireguard(PeerId(1)));
+        env.publish(PeerRouteUpdate {
+            inner: Arc::new(routes),
+        })
+        .await?;
+        peer.ask(SeedPath).await?;
+        let paths = async || env.bus.ask(GetRetained::<BestPaths>::default()).await;
+        discoverer.ask(DialPending("203.0.113.1".parse()?)).await?;
+        tokio::time::sleep(Duration::from_millis(1700)).await;
+        assert!(paths().await?.is_some_and(|p| p.0.len() == 1));
+
+        discoverer.ask(DialPending("192.0.2.7".parse()?)).await?;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        discoverer.ask(DialPending("192.0.2.9".parse()?)).await?;
+        peer.ask(ScheduleProbe::Periodic).await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(paths().await?.is_some_and(|p| p.0.len() == 1));
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert!(paths().await?.is_some_and(|p| p.0.is_empty()));
         discoverer.stop_gracefully().await?;
         Ok(())
     }

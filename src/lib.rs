@@ -340,10 +340,19 @@ impl Device {
 
         let ephemeral_port = self.ports.take();
 
-        self.channel()?
-            .tcp_connect((ip, ephemeral_port).into(), remote)
-            .await
-            .map_err(Into::into)
+        let channel = self.channel()?;
+        let connect = channel.tcp_connect((ip, ephemeral_port).into(), remote);
+        tokio::pin!(connect);
+        // A stale direct path would otherwise go unchecked until the
+        // next periodic round. Keep the original socket and its SYN timer.
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(700), &mut connect).await {
+            return result.map_err(Into::into);
+        }
+        let _ = self
+            .runtime
+            .tell(ts_runtime::DialPending(remote.ip()))
+            .try_send();
+        connect.await.map_err(Into::into)
     }
 
     /// Get our node info.

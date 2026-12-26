@@ -130,7 +130,7 @@ pub struct SelfRouteUpdate {
     pub overlay_in_routes: Arc<ts_bart::Table<InboundRouteAction>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct PeerRouteUpdate {
     pub inner: Arc<PeerRoutesInner>,
 }

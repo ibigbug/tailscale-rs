@@ -144,15 +144,20 @@ impl Netstack {
         {
             return;
         }
-        let next_deadline = now + smoltcp::time::Duration::from_secs(60);
         self.pending_tcp_closes.retain_mut(|(handle, end)| {
             let handle = *handle;
             let sock = self.socket_set.get::<tcp::Socket>(handle);
             let queued = sock.send_queue();
+            // smoltcp backs off retransmissions up to 60s apart, so unacknowledged data needs
+            // 120s to get another attempt after an outage of up to a minute. Sockets with nothing
+            // left to deliver (including aborted ones) release their buffers sooner.
+            let unacknowledged = queued > 0 && sock.state() != tcp::State::Closed;
+            let wait = smoltcp::time::Duration::from_secs(if unacknowledged { 120 } else { 60 });
+            let next_deadline = now + wait;
             let (deadline, previous) = end.get_or_insert((next_deadline, queued));
-            // No writer remains. A smaller queue means the peer is still
-            // acknowledging buffered data, so give it another interval.
-            if now >= *deadline && queued < *previous {
+            // No writer remains. A smaller queue means the peer is still acknowledging buffered
+            // data, so restart the wait, which gets shorter once everything is acknowledged.
+            if queued < *previous {
                 (*deadline, *previous) = (next_deadline, queued);
             }
             // We have to check sock.remote_endpoint() to ensure RST packets are properly sent on

@@ -814,6 +814,105 @@ mod connect_tests {
     }
 
     #[test]
+    fn a_dropped_upload_survives_a_short_outage_but_not_forever() {
+        for (outage_secs, recovers) in [(40, true), (600, false)] {
+            let mut stack = Netstack::new(
+                Config {
+                    loopback: true,
+                    ..Default::default()
+                },
+                Instant::ZERO,
+            );
+            let Response::TcpListen(tcp::listen::Response::Listening { handle: listener }) = stack
+                .process_tcp_listen(
+                    tcp::listen::Command::Listen {
+                        local_endpoint: ([127, 0, 0, 1], 443).into(),
+                    },
+                    None,
+                )
+            else {
+                panic!("not listening");
+            };
+            let reply = connect(&mut stack);
+            let mut network = Loopback::new(Medium::Ip);
+            stack.poll_device_io(Instant::ZERO, &mut network);
+            let Ok(Response::TcpStream(tcp::stream::Response::Connected { handle })) =
+                reply.try_recv()
+            else {
+                panic!("connection not established");
+            };
+            let Response::TcpListen(tcp::listen::Response::Accepted { handle: peer, .. }) =
+                stack.process_tcp_listen(tcp::listen::Command::Accept { handle: listener }, None)
+            else {
+                panic!("connection not accepted");
+            };
+
+            let sent = stack.process_tcp_stream(
+                tcp::stream::Command::Send {
+                    buf: bytes::Bytes::from_static(b"tail"),
+                },
+                Some(handle),
+            );
+            assert!(matches!(
+                sent,
+                Response::TcpStream(tcp::stream::Response::Sent { n: 4 })
+            ));
+            let dropped = stack.process_tcp_stream(
+                tcp::stream::Command::Drop {
+                    abort: false,
+                    dropped: Default::default(),
+                },
+                Some(handle),
+            );
+            assert!(matches!(dropped, Response::Ok));
+
+            // During the outage packets leave the stack, but are never forwarded.
+            let (near, far) = Pipe::unbounded();
+            let mut outage = PipeDev {
+                pipe: near,
+                medium: Medium::Ip,
+                mtu: 1280,
+            };
+            let lose_tails = || {
+                far.rx
+                    .try_iter()
+                    .filter(|packet| packet.ends_with(b"tail"))
+                    .count()
+            };
+            let mut now = Instant::ZERO;
+            stack.poll_device_io(now, &mut outage);
+            let mut lost = lose_tails();
+            assert_eq!(lost, 1, "the tail must first be sent at time zero");
+
+            // Only wake when the stack asks to, so its own backoff decides when to retransmit.
+            let restored = Instant::from_secs(outage_secs);
+            while !stack.pending_tcp_closes.is_empty() {
+                let at = stack.poll_at(now).unwrap();
+                assert!(at > now, "the stack is spinning at {now}");
+                now = at;
+                if now < restored {
+                    stack.poll_device_io(now, &mut outage);
+                    lost += lose_tails();
+                } else {
+                    stack.poll_device_io(now, &mut network);
+                }
+            }
+            assert!(lost > 1, "the outage must also swallow retransmissions");
+
+            match stack.process_tcp_stream(tcp::stream::Command::Recv { max_len: None }, Some(peer))
+            {
+                Response::TcpStream(tcp::stream::Response::Recv { buf }) if recovers => {
+                    assert_eq!(&buf[..], b"tail");
+                }
+                Response::WouldBlock { .. } if !recovers => {
+                    assert!(now <= Instant::from_secs(120), "released late, at {now}");
+                }
+                other => panic!("{outage_secs}s outage: released at {now}, peer got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn cancelled_queued_reply_releases_an_established_connection() {
         for consume in [false, true] {
             let mut stack = Netstack::new(

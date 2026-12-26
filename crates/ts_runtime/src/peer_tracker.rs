@@ -232,7 +232,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                     });
 
                     for node in new_nodes {
-                        let peer_id = upsert_peer(&mut txn, node);
+                        let peer_id = upsert_peer(&mut txn, node, &mut deletions);
                         upserts.insert(peer_id);
                     }
                 }
@@ -253,24 +253,28 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                     }
 
                     for peer in upsert {
-                        let id = upsert_peer(&mut txn, peer);
+                        let id = upsert_peer(&mut txn, peer, &mut deletions);
 
                         upserts.insert(id);
                     }
 
                     for update in patch {
-                        if txn
-                            .Peers
-                            .indexes()
-                            .control_id()
-                            .with_mut(&update.id, |id, node| {
-                                node.apply_update(update);
-                                upserts.insert(*id);
-                            })
-                            .is_none()
-                        {
+                        let peer = txn.Peers.ro_indexes().control_id.get(&update.id);
+                        let Some((_, mut node)) = peer else {
                             tracing::warn!(?update, "no peer for update");
+                            continue;
                         };
+                        node.apply_update(update);
+                        // Unlike a full node, a later patch cannot restore a displaced peer. Refuse
+                        // the whole patch rather than lose a peer which may still be valid.
+                        if node_key_owner(&txn, &node).is_some() {
+                            tracing::warn!(
+                                control_node_id = update.id,
+                                "ignoring patch that claims another peer's node key"
+                            );
+                            continue;
+                        }
+                        upserts.insert(upsert_peer(&mut txn, &node, &mut deletions));
                     }
                 }
             }
@@ -308,8 +312,27 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
     }
 }
 
-fn upsert_peer(txn: &mut kv::Transaction, peer: &Node) -> PeerId {
+/// Get the other peer that holds `peer`'s node key, if there is one.
+fn node_key_owner(txn: &kv::Transaction, peer: &Node) -> Option<PeerId> {
+    txn.Peers
+        .ro_indexes()
+        .node_key
+        .with(&peer.node_key, |id, old| {
+            (old.stable_id != peer.stable_id).then_some(*id)
+        })
+        .flatten()
+}
+
+fn upsert_peer(txn: &mut kv::Transaction, peer: &Node, deletions: &mut HashSet<PeerId>) -> PeerId {
     static NEXT_PEER_ID: AtomicU32 = AtomicU32::new(0);
+
+    // A node can re-register under a new stable ID before control removes the old one. The node
+    // key identifies a single tunnel, so it belongs to whichever full node claimed it last. If
+    // peers exchange keys, the displaced one is added again by its own upsert.
+    if let Some(id) = node_key_owner(txn, peer) {
+        txn.Peers.delete(&id);
+        deletions.insert(id);
+    }
 
     txn.Peers
         .indexes()
@@ -335,12 +358,188 @@ impl PeerTracker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use kameo::actor::Spawn;
+    use ts_control::{NodeUpdate, PeerUpdate, StableNodeId, StateUpdate, TailnetAddress};
+    use ts_keys::{DiscoPublicKey, NodePublicKey};
 
     use super::*;
+    use crate::retained_bus::GetRetained;
+
+    /// A peer whose stable ID and addresses are derived from its control ID.
+    pub(crate) fn node(id: u8, name: &str, node_key: NodePublicKey) -> Node {
+        let ipv4 = std::net::Ipv4Addr::new(100, 64, 0, id);
+        let ipv6 = std::net::Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, id.into());
+        Node {
+            id: id.into(),
+            stable_id: StableNodeId(format!("stable-{id}")),
+            hostname: name.into(),
+            capability_version: Default::default(),
+            status: Default::default(),
+            tailnet: Some("example.ts.net".into()),
+            node_capabilities: Default::default(),
+            tags: vec![],
+            tailnet_address: TailnetAddress {
+                ipv4: ipv4.into(),
+                ipv6: ipv6.into(),
+            },
+            node_key,
+            node_key_expiry: None,
+            machine_key: None,
+            disco_key: None,
+            tailnet_lock_key_signature: None,
+            accepted_routes: vec![IpAddr::from(ipv4).into(), IpAddr::from(ipv6).into()],
+            underlay_addresses: vec![],
+            derp_region: None,
+        }
+    }
+
+    pub(crate) fn delta(remove: Vec<i64>, upsert: Vec<Node>, patch: Vec<NodeUpdate>) -> PeerUpdate {
+        PeerUpdate::Delta {
+            patch,
+            upsert,
+            remove,
+        }
+    }
+
+    /// Deliver an update as the control runner does, and return the change that was published.
+    pub(crate) async fn apply(
+        env: &Env,
+        tracker: &ActorRef<PeerTracker>,
+        update: PeerUpdate,
+    ) -> Arc<PeerState> {
+        let update = Arc::new(StateUpdate {
+            derp: None,
+            node: None,
+            peer_update: Some(update),
+            ping: None,
+            packetfilter: None,
+            pop_browser_url: None,
+            dial_plan: None,
+        });
+        tracker.ask(update).await.expect("peer tracker stopped");
+        env.bus
+            .ask(GetRetained::<Arc<PeerState>>::default())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn by_name(tracker: &ActorRef<PeerTracker>, name: &str) -> Option<Node> {
+        let name = format!("{name}.example.ts.net");
+        tracker.ask(PeerByName { name }).await.unwrap()
+    }
+
+    async fn by_ip(tracker: &ActorRef<PeerTracker>, node: &Node) -> Option<Node> {
+        let ip = node.tailnet_address.ipv4.addr().into();
+        tracker.ask(PeerByTailnetIp { ip }).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn patched_disco_key_can_be_reused_by_another_stable_id() {
+        let env = Env::new(ts_keys::NodeState::generate());
+        let tracker = PeerTracker::spawn(env.clone());
+        let [old, shared, new] = [(); 3].map(|()| DiscoPublicKey::random());
+
+        let mut a = node(1, "a", NodePublicKey::random());
+        a.disco_key = Some(old);
+        apply(&env, &tracker, PeerUpdate::Full(vec![a.clone()])).await;
+        let patch = NodeUpdate {
+            id: a.id,
+            disco_key: Some(shared),
+            ..Default::default()
+        };
+        apply(&env, &tracker, delta(vec![], vec![], vec![patch])).await;
+        let patched = by_name(&tracker, "a").await.unwrap();
+        assert_eq!(patched.disco_key, Some(shared));
+
+        let mut b = node(2, "b", NodePublicKey::random());
+        b.disco_key = Some(shared);
+        apply(&env, &tracker, delta(vec![], vec![b.clone()], vec![])).await;
+        // 0.7.1 panicked here: the old key's index entry now belonged to the other peer.
+        a.disco_key = Some(new);
+        apply(&env, &tracker, delta(vec![], vec![a.clone()], vec![])).await;
+        assert_eq!(by_ip(&tracker, &a).await, Some(a.clone()));
+        assert_eq!(by_ip(&tracker, &b).await, Some(b.clone()));
+
+        apply(&env, &tracker, delta(vec![a.id], vec![], vec![])).await;
+        assert_eq!(by_ip(&tracker, &a).await, None);
+        assert_eq!(by_ip(&tracker, &b).await, Some(b));
+    }
+
+    #[tokio::test]
+    async fn node_key_moves_to_the_latest_stable_id_before_removal() {
+        let env = Env::new(ts_keys::NodeState::generate());
+        let tracker = PeerTracker::spawn(env.clone());
+        let a = node(1, "a", NodePublicKey::random());
+        let old = apply(&env, &tracker, PeerUpdate::Full(vec![a.clone()])).await;
+
+        let b = node(2, "a", a.node_key);
+        let moved = apply(&env, &tracker, delta(vec![], vec![b.clone()], vec![])).await;
+        assert_eq!(moved.deletions, old.upserts);
+        assert_eq!(by_ip(&tracker, &a).await, None);
+
+        // The late removal of the old registration must not affect the new one.
+        apply(&env, &tracker, delta(vec![a.id], vec![], vec![])).await;
+        assert_eq!(by_name(&tracker, "a").await, Some(b.clone()));
+
+        // A patch cannot take the key, and both peers stay as they were.
+        let c = node(3, "c", NodePublicKey::random());
+        let patch = NodeUpdate {
+            id: c.id,
+            node_key: Some(b.node_key),
+            ..Default::default()
+        };
+        apply(&env, &tracker, delta(vec![], vec![c.clone()], vec![patch])).await;
+        assert_eq!(by_ip(&tracker, &b).await, Some(b));
+        assert_eq!(by_ip(&tracker, &c).await, Some(c));
+    }
+
+    #[tokio::test]
+    async fn removal_and_reregistration_can_share_a_delta() {
+        let env = Env::new(ts_keys::NodeState::generate());
+        let tracker = PeerTracker::spawn(env.clone());
+        let mut old = node(1, "a", NodePublicKey::random());
+        old.disco_key = Some(DiscoPublicKey::random());
+        let mut previous = apply(&env, &tracker, PeerUpdate::Full(vec![old.clone()])).await;
+
+        // The first round changes the stable ID, the second one keeps it.
+        for _ in 0..2 {
+            let mut new = old.clone();
+            new.id += 1;
+            new.stable_id = StableNodeId("stable-new".into());
+            let update = delta(vec![old.id], vec![new.clone()], vec![]);
+            let state = apply(&env, &tracker, update).await;
+            assert_eq!(state.deletions, previous.upserts);
+            assert!(state.upserts.is_disjoint(&state.deletions));
+            assert_eq!(by_name(&tracker, "a").await, Some(new.clone()));
+            assert_eq!(by_ip(&tracker, &new).await, Some(new.clone()));
+            (old, previous) = (new, state);
+        }
+    }
+
+    #[tokio::test]
+    async fn peers_can_exchange_names_or_keys_in_one_delta() {
+        let env = Env::new(ts_keys::NodeState::generate());
+        let tracker = PeerTracker::spawn(env.clone());
+        let mut a = node(1, "a", NodePublicKey::random());
+        let mut b = node(2, "b", NodePublicKey::random());
+        apply(&env, &tracker, PeerUpdate::Full(vec![a.clone(), b.clone()])).await;
+
+        std::mem::swap(&mut a.hostname, &mut b.hostname);
+        let update = delta(vec![], vec![a.clone(), b.clone()], vec![]);
+        apply(&env, &tracker, update).await;
+        assert_eq!(by_name(&tracker, "b").await, Some(a.clone()));
+        assert_eq!(by_name(&tracker, "a").await, Some(b.clone()));
+
+        std::mem::swap(&mut a.node_key, &mut b.node_key);
+        let update = delta(vec![], vec![a.clone(), b.clone()], vec![]);
+        apply(&env, &tracker, update).await;
+        assert_eq!(by_name(&tracker, "b").await, Some(a));
+        assert_eq!(by_name(&tracker, "a").await, Some(b));
+    }
 
     struct PendingCount;
     impl Message<PendingCount> for PeerTracker {

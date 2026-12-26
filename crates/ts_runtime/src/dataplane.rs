@@ -335,6 +335,17 @@ impl Message<Arc<PeerState>> for DataplaneActor {
                 wg.remove_peer(ts_tunnel::PeerId(delete.0));
             }
 
+            // Sessions, timers and handshake state are bound to the old node key, so rebuild the
+            // peer when it changes. Release every old key first, as another peer may now own it.
+            for upsert in &msg.upserts {
+                let id = ts_tunnel::PeerId(upsert.0);
+                if let Some(old) = wg.peer_key(id)
+                    && peers.with(upsert, |node| node.node_key != old) == Some(true)
+                {
+                    wg.remove_peer(id);
+                }
+            }
+
             for &upsert in &msg.upserts {
                 peers.with(&upsert, |node| {
                     wg.upsert_peer(ts_tunnel::PeerConfig::new(
@@ -347,5 +358,117 @@ impl Message<Arc<PeerState>> for DataplaneActor {
         }
 
         tracing::trace!("applied new peer state");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use ts_control::{NodeUpdate, PeerUpdate};
+    use ts_dataplane::async_tokio::DataPlane;
+    use ts_tunnel::{Endpoint, NodeKeyPair, PeerConfig, PeerId};
+
+    use super::*;
+    use crate::peer_tracker::{
+        PeerTracker,
+        tests::{apply, delta, node},
+    };
+
+    /// Returns the dataplane once all earlier messages have been handled.
+    struct GetDataPlane;
+
+    impl Message<GetDataPlane> for DataplaneActor {
+        type Reply = Arc<DataPlane>;
+
+        async fn handle(
+            &mut self,
+            _: GetDataPlane,
+            _: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            self.dataplane.clone()
+        }
+    }
+
+    /// Send a packet to the peer which owns `remote`'s key, and report whether it was received.
+    fn deliver(local: &mut Endpoint, remote: &mut Endpoint, key: &NodeKeyPair) -> bool {
+        let now = Instant::now();
+        let id = local.peer_id(key.public).expect("peer has no tunnel");
+        let sent = local.send(now, [(id, vec![PacketMut::from(vec![1u8; 16])])]);
+        let mut packets: Vec<_> = sent.to_peers.into_values().flatten().collect();
+
+        // Allow one round trip for a handshake.
+        for _ in 0..2 {
+            let received = remote.recv(now, packets);
+            if received.to_local.values().any(|p| !p.is_empty()) {
+                return true;
+            }
+            let replies = received.to_peers.into_values().flatten();
+            packets = local
+                .recv(now, replies)
+                .to_peers
+                .into_values()
+                .flatten()
+                .collect();
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn changed_node_key_replaces_the_tunnel() {
+        let env = Env::new(ts_keys::NodeState::generate());
+        let tracker = PeerTracker::spawn(env.clone());
+        let actor = DataplaneActor::spawn(env.clone());
+        let plane = actor.ask(GetDataPlane).await.unwrap();
+
+        let remote = || {
+            let key = NodeKeyPair::random();
+            let mut endpoint = Endpoint::new(key.clone());
+            endpoint.upsert_peer(PeerConfig::new(
+                PeerId(1),
+                env.keys.node_keys.public,
+                [0; 32],
+            ));
+            (key, endpoint)
+        };
+        let (key1, mut remote1) = remote();
+        let (key2, mut remote2) = remote();
+        let (key3, mut remote3) = remote();
+
+        let full = PeerUpdate::Full(vec![node(1, "a", key1.public)]);
+        apply(&env, &tracker, full).await;
+        actor.ask(GetDataPlane).await.unwrap();
+        let id = {
+            let wg = &mut plane.inner().await.wireguard;
+            assert!(deliver(wg, &mut remote1, &key1));
+            wg.peer_id(key1.public)
+        };
+
+        // The same peer gets a new key while its old session is still active.
+        let patch = NodeUpdate {
+            id: 1,
+            node_key: Some(key2.public),
+            ..Default::default()
+        };
+        apply(&env, &tracker, delta(vec![], vec![], vec![patch])).await;
+        actor.ask(GetDataPlane).await.unwrap();
+        {
+            let wg = &mut plane.inner().await.wireguard;
+            assert_eq!(wg.peer_id(key1.public), None);
+            assert_eq!(wg.peer_id(key2.public), id);
+            assert!(deliver(wg, &mut remote2, &key2));
+        }
+
+        // Another peer takes over a key which its owner gives up in the same delta.
+        let b = node(2, "b", key1.public);
+        apply(&env, &tracker, delta(vec![], vec![b], vec![])).await;
+        let upserts = vec![node(1, "a", key3.public), node(2, "b", key2.public)];
+        apply(&env, &tracker, delta(vec![], upserts, vec![])).await;
+        actor.ask(GetDataPlane).await.unwrap();
+        let wg = &mut plane.inner().await.wireguard;
+        assert_eq!(wg.peer_id(key3.public), id);
+        assert_ne!(wg.peer_id(key2.public), id);
+        assert!(deliver(wg, &mut remote2, &key2));
+        assert!(deliver(wg, &mut remote3, &key3));
     }
 }

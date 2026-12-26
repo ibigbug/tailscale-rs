@@ -23,7 +23,8 @@ ts_kv_store::store! {
             index(stable_id: StableNodeId; assert);
             index(control_id: ts_control::NodeId = |node: &Node| Some(node.id); replace);
             index(hostname: String; replace);
-            index(fqdn: String = |node: &Node| node.fqdn_opt(false); assert);
+            // Peers can exchange names within one update, so a name may briefly have two owners.
+            index(fqdn: String = |node: &Node| node.fqdn_opt(false); replace);
             index(
                 tailnet_ip: IpNet = |node: &Node| [node.tailnet_address.ipv4.into(), node.tailnet_address.ipv6.into()];
                 custom(BartIpIndex)

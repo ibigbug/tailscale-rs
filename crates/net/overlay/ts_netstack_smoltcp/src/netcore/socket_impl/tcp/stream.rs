@@ -140,14 +140,21 @@ impl Netstack {
             && self
                 .pending_tcp_closes
                 .first()
-                .is_some_and(|(_, end)| end.is_some_and(|at| now < at))
+                .is_some_and(|(_, end)| end.is_some_and(|(deadline, _)| now < deadline))
         {
             return;
         }
+        let next_deadline = now + smoltcp::time::Duration::from_secs(60);
         self.pending_tcp_closes.retain_mut(|(handle, end)| {
             let handle = *handle;
-            let deadline = *end.get_or_insert_with(|| now + smoltcp::time::Duration::from_secs(60));
             let sock = self.socket_set.get::<tcp::Socket>(handle);
+            let queued = sock.send_queue();
+            let (deadline, previous) = end.get_or_insert((next_deadline, queued));
+            // No writer remains. A smaller queue means the peer is still
+            // acknowledging buffered data, so give it another interval.
+            if now >= *deadline && queued < *previous {
+                (*deadline, *previous) = (next_deadline, queued);
+            }
             // We have to check sock.remote_endpoint() to ensure RST packets are properly sent on
             // abort(). As of smoltcp 0.14.0, calling sock.abort() sets the socket state to Closed,
             // but doesn't clear the 4-tuple (including the remote endpoint) because it needs the
@@ -158,7 +165,7 @@ impl Netstack {
             // response to any packets from the peer. It matters more if the peer is silent unless
             // it receives data from us; if the RST isn't sent, the peer might wait forever without
             // realizing this side of the stream had gone away.
-            let should_remove = now >= deadline
+            let should_remove = now >= *deadline
                 || (sock.state() == tcp::State::Closed && sock.remote_endpoint().is_none());
             if should_remove {
                 self.socket_set.remove(handle);
@@ -166,6 +173,9 @@ impl Netstack {
 
             !should_remove
         });
+        // Extending a deadline can break the order which `poll_at` and the check above rely on.
+        self.pending_tcp_closes
+            .sort_unstable_by_key(|(_, end)| end.map(|(deadline, _)| deadline));
 
         // Only log a single warning when we exceed the threshold, and don't reset the warning flag
         // until we've dropped below half the warning threshold. This prevents spamming the logs

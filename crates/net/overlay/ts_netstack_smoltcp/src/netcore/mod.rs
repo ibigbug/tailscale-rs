@@ -74,10 +74,12 @@ pub struct Netstack {
     /// they reach the `CLOSED` state, when they're removed and the underlying [`Socket`][1] can be
     /// dropped.
     ///
+    /// The first drain sets a deadline, and records how many bytes were queued for sending then.
+    ///
     /// See also: [`Netstack::drain_tcp_closes`].
     ///
     /// [1]: smoltcp::socket::tcp::Socket
-    pending_tcp_closes: Vec<(SocketHandle, Option<smoltcp::time::Instant>)>,
+    pending_tcp_closes: Vec<(SocketHandle, Option<(smoltcp::time::Instant, usize)>)>,
 
     /// If `true`, we've logged a warning that the length of `pending_tcp_closes` exceeds
     /// [`WARN_PENDING_CLOSES`]. This flag prevents us from spamming the logs on every netstack poll
@@ -145,11 +147,11 @@ impl Netstack {
     /// Report the next time the netstack should be polled.
     pub fn poll_at(&mut self, now: smoltcp::time::Instant) -> Option<smoltcp::time::Instant> {
         let next = self.iface.poll_at(now, &self.socket_set);
-        // Close deadlines are assigned in insertion order on the first poll
-        // after ownership is released. The oldest one is always first.
+        // The close queue keeps the earliest deadline first, including
+        // after extending a stream that is still making progress.
         match self.pending_tcp_closes.first() {
-            Some((_, deadline)) => {
-                let limit = deadline.unwrap_or(now);
+            Some((_, end)) => {
+                let limit = end.map_or(now, |(deadline, _)| deadline);
                 Some(next.map_or(limit, |at| at.min(limit)))
             }
             None => next,
@@ -751,43 +753,64 @@ mod connect_tests {
 
     #[test]
     fn a_dropped_stream_releases_buffers_without_a_fin_reply() {
-        let mut stack = Netstack::new(
-            Config {
-                loopback: true,
-                ..Default::default()
-            },
-            Instant::ZERO,
-        );
-        let listen = stack.process_tcp_listen(
-            tcp::listen::Command::Listen {
-                local_endpoint: ([127, 0, 0, 1], 443).into(),
-            },
-            None,
-        );
-        assert!(matches!(listen, Response::TcpListen(_)));
-        let reply = connect(&mut stack);
-        stack.poll_device_io(Instant::ZERO, &mut Loopback::new(Medium::Ip));
-        let Ok(Response::TcpStream(tcp::stream::Response::Connected { handle })) = reply.try_recv()
-        else {
-            panic!("connection not established");
-        };
-        stack.pump_waiters();
-        stack
-            .socket_set
-            .get_mut::<smoltcp::socket::tcp::Socket>(handle)
-            .close();
-        stack.pending_tcp_closes.push((handle, None));
-        stack.drain_tcp_closes(Instant::ZERO, false);
-        stack.drain_tcp_closes(Instant::from_secs(59), false);
-        assert_eq!(stack.pending_tcp_closes.len(), 1);
-        assert!(
-            stack
-                .poll_at(Instant::from_secs(59))
-                .is_some_and(|at| at <= Instant::from_secs(60))
-        );
-        stack.drain_tcp_closes(Instant::from_secs(60), false);
-        assert!(stack.pending_tcp_closes.is_empty());
-        assert!(!stack.socket_set.iter().any(|(id, _)| id == handle));
+        for uploading in [false, true] {
+            let mut stack = Netstack::new(
+                Config {
+                    loopback: true,
+                    ..Default::default()
+                },
+                Instant::ZERO,
+            );
+            let listen = stack.process_tcp_listen(
+                tcp::listen::Command::Listen {
+                    local_endpoint: ([127, 0, 0, 1], 443).into(),
+                },
+                None,
+            );
+            assert!(matches!(listen, Response::TcpListen(_)));
+            let reply = connect(&mut stack);
+            stack.poll_device_io(Instant::ZERO, &mut Loopback::new(Medium::Ip));
+            let Ok(Response::TcpStream(tcp::stream::Response::Connected { handle })) =
+                reply.try_recv()
+            else {
+                panic!("connection not established");
+            };
+            stack.pump_waiters();
+            let socket = stack
+                .socket_set
+                .get_mut::<smoltcp::socket::tcp::Socket>(handle);
+            if uploading {
+                assert_eq!(socket.send_slice(b"tail"), Ok(4));
+            }
+            socket.close();
+            stack.pending_tcp_closes.push((handle, None));
+            stack.drain_tcp_closes(Instant::ZERO, false);
+            let mut deadline = 60;
+            if uploading {
+                // Let the peer ACK the data just before the first deadline.
+                let mut loopback = Loopback::new(Medium::Ip);
+                for at in [59_000, 59_100, 59_200] {
+                    stack.poll_device_io(Instant::from_millis(at), &mut loopback);
+                }
+                assert_eq!(
+                    stack
+                        .socket_set
+                        .get::<smoltcp::socket::tcp::Socket>(handle)
+                        .send_queue(),
+                    0
+                );
+                stack.drain_tcp_closes(Instant::from_secs(60), false);
+                deadline = 120;
+            }
+            let before = Instant::from_secs(deadline - 1);
+            let deadline = Instant::from_secs(deadline);
+            stack.drain_tcp_closes(before, false);
+            assert_eq!(stack.pending_tcp_closes.len(), 1);
+            assert!(stack.poll_at(before).is_some_and(|at| at <= deadline));
+            stack.drain_tcp_closes(deadline, false);
+            assert!(stack.pending_tcp_closes.is_empty());
+            assert!(!stack.socket_set.iter().any(|(id, _)| id == handle));
+        }
     }
 
     #[test]

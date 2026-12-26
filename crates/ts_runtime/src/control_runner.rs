@@ -6,7 +6,7 @@ use kameo::{
     actor::{ActorRef, Spawn, WeakActorRef},
     message::{Context, StreamMessage},
     prelude::{Message, ReplySender},
-    reply::DelegatedReply,
+    reply::{BoxReplySender, DelegatedReply},
     supervision::RestartPolicy,
 };
 use tokio::{
@@ -33,11 +33,13 @@ use crate::{
 pub struct ControlRunner {
     env: Env,
     auth: Option<AuthResponse>,
-    pending_auth_requests: Vec<ReplySender<AuthResponse>>,
+    pending_auth_requests: Waiters<AuthResponse>,
     endpoints: watch::Sender<Arc<[Endpoint]>>,
 
     self_node: Option<Node>,
-    pending_node_requests: Vec<PendingNodeRequest>,
+    pending_ipv4: Waiters<Option<Ipv4Addr>>,
+    pending_ipv6: Waiters<Option<Ipv6Addr>>,
+    pending_node: Waiters<Option<Node>>,
 }
 
 /// The response to [`AuthUrl`]: what the state of control server auth is.
@@ -85,6 +87,7 @@ struct ControlSession {
     params: Params,
     endpoints: watch::Receiver<Arc<[Endpoint]>>,
     owner: WeakActorRef<ControlRunner>,
+    registered: bool,
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -101,6 +104,7 @@ impl kameo::Actor for ControlRunner {
             params: params.clone(),
             endpoints: rx,
             owner: slf.downgrade(),
+            registered: false,
         };
         Task::supervise_with(&slf, move || session.clone().run())
             .restart_policy(RestartPolicy::Transient)
@@ -120,11 +124,13 @@ impl kameo::Actor for ControlRunner {
 
         Ok(Self {
             auth: None,
-            pending_auth_requests: Vec::new(),
+            pending_auth_requests: Waiters::new(),
             env: params.env,
             endpoints,
             self_node: None,
-            pending_node_requests: Default::default(),
+            pending_ipv4: Waiters::new(),
+            pending_ipv6: Waiters::new(),
+            pending_node: Waiters::new(),
         })
     }
 }
@@ -141,12 +147,11 @@ impl ControlRunner {
             return ctx.reply(Some(node.tailnet_address.ipv4.addr()));
         }
 
-        let (deleg, replier) = ctx.reply_sender();
-        if let Some(replier) = replier {
-            self.pending_node_requests
-                .push(PendingNodeRequest::Ipv4(replier));
+        if self.auth == Some(AuthResponse::KeyRejected) {
+            return ctx.reply(None);
         }
-
+        let (deleg, replier) = ctx.reply_sender();
+        self.pending_ipv4.add(replier);
         deleg
     }
 
@@ -160,12 +165,11 @@ impl ControlRunner {
             return ctx.reply(Some(node.tailnet_address.ipv6.addr()));
         }
 
-        let (deleg, replier) = ctx.reply_sender();
-        if let Some(replier) = replier {
-            self.pending_node_requests
-                .push(PendingNodeRequest::Ipv6(replier));
+        if self.auth == Some(AuthResponse::KeyRejected) {
+            return ctx.reply(None);
         }
-
+        let (deleg, replier) = ctx.reply_sender();
+        self.pending_ipv6.add(replier);
         deleg
     }
 
@@ -179,12 +183,11 @@ impl ControlRunner {
             return ctx.reply(Some(node.clone()));
         }
 
-        let (deleg, replier) = ctx.reply_sender();
-        if let Some(replier) = replier {
-            self.pending_node_requests
-                .push(PendingNodeRequest::SelfNode(replier));
+        if self.auth == Some(AuthResponse::KeyRejected) {
+            return ctx.reply(None);
         }
-
+        let (deleg, replier) = ctx.reply_sender();
+        self.pending_node.add(replier);
         deleg
     }
 
@@ -198,7 +201,7 @@ impl ControlRunner {
             return ctx.reply(auth.clone());
         }
         let (deleg, replier) = ctx.reply_sender();
-        self.pending_auth_requests.extend(replier);
+        self.pending_auth_requests.add(replier);
         deleg
     }
 }
@@ -222,8 +225,16 @@ impl ControlSession {
             } else {
                 tracing::debug!(%error, ?delay, "retrying control");
             }
-            sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(30));
+            // A local network change can restore connectivity before the
+            // retry timer. Latency-only updates must not bypass the backoff.
+            let before = self.endpoints.borrow_and_update().clone();
+            tokio::select! {
+                _ = sleep(delay) => delay = (delay * 2).min(Duration::from_secs(30)),
+                changed = self.endpoints.wait_for(|ep| *ep != before) => {
+                    if changed.is_err() { return }
+                    delay = Duration::from_secs(1);
+                }
+            }
         }
     }
 
@@ -242,13 +253,21 @@ impl ControlSession {
                 true,
             )
             .await?;
+        // On reconnect try the registered node first. An ephemeral node
+        // may have been deleted while offline. Only then try the original
+        // enrollment key once, without resending it on every map reconnect.
+        let mut enroll = !self.registered;
         let mut followup = None;
         loop {
             let interactive = followup.is_some();
             let register = ts_control::register(
                 &self.params.config,
                 &self.params.config.server_url,
-                self.params.auth_key.as_deref(),
+                if enroll {
+                    self.params.auth_key.as_deref()
+                } else {
+                    None
+                },
                 followup,
                 &self.params.env.keys,
                 &conn,
@@ -267,6 +286,13 @@ impl ControlSession {
             };
             let auth = match result {
                 Ok(()) => AuthResponse::Authorized,
+                Err(RegistrationError::MachineNotAuthorized(_))
+                    if !enroll && !interactive && self.params.auth_key.is_some() =>
+                {
+                    enroll = true;
+                    followup = None;
+                    continue;
+                }
                 Err(RegistrationError::MachineNotAuthorized(Some(url))) => {
                     AuthResponse::InteractiveAuthRequired(url)
                 }
@@ -278,7 +304,7 @@ impl ControlSession {
             }
             match auth {
                 AuthResponse::Authorized => {
-                    self.params.auth_key = None;
+                    self.registered = true;
                     break;
                 }
                 AuthResponse::KeyRejected => return Ok(()),
@@ -369,8 +395,11 @@ impl Message<AuthResponse> for ControlRunner {
     type Reply = ();
 
     async fn handle(&mut self, auth: AuthResponse, _: &mut Context<Self, Self::Reply>) {
-        for req in self.pending_auth_requests.drain(..) {
-            req.send(auth.clone());
+        self.pending_auth_requests.send(&auth);
+        if auth == AuthResponse::KeyRejected {
+            self.pending_ipv4.send(&None);
+            self.pending_ipv6.send(&None);
+            self.pending_node.send(&None);
         }
         if !matches!(auth, AuthResponse::Authorized) {
             self.self_node = None;
@@ -379,10 +408,28 @@ impl Message<AuthResponse> for ControlRunner {
     }
 }
 
-enum PendingNodeRequest {
-    Ipv4(ReplySender<Option<Ipv4Addr>>),
-    Ipv6(ReplySender<Option<Ipv6Addr>>),
-    SelfNode(ReplySender<Option<Node>>),
+// ReplySender does not expose cancellation. Keep its underlying channel
+// with a typed boundary so a stream of timed-out calls while offline only
+// retains live waiters and at most the last batch of cancelled requests.
+struct Waiters<T>(Vec<BoxReplySender>, std::marker::PhantomData<fn(T)>);
+
+impl<T: kameo::Reply<Ok = T> + Clone> Waiters<T> {
+    fn new() -> Self {
+        Self(Vec::new(), std::marker::PhantomData)
+    }
+
+    fn add(&mut self, sender: Option<ReplySender<T>>) {
+        self.0.retain(|tx| !tx.is_closed());
+        if let Some(tx) = sender {
+            self.0.push(tx.boxed());
+        }
+    }
+
+    fn send(&mut self, value: &T) {
+        for tx in self.0.drain(..) {
+            drop(tx.send(Ok(Box::new(value.clone()))));
+        }
+    }
 }
 
 impl Message<Arc<StateUpdate>> for ControlRunner {
@@ -424,18 +471,12 @@ impl Message<Arc<StateUpdate>> for ControlRunner {
         }
 
         if let Some(node) = &self.self_node {
-            for req in self.pending_node_requests.drain(..) {
-                match req {
-                    PendingNodeRequest::Ipv4(sender) => {
-                        sender.send(Some(node.tailnet_address.ipv4.addr()));
-                    }
-                    PendingNodeRequest::Ipv6(sender) => {
-                        sender.send(Some(node.tailnet_address.ipv6.addr()));
-                    }
-                    PendingNodeRequest::SelfNode(sender) => {
-                        sender.send(Some(node.clone()));
-                    }
-                }
+            self.pending_ipv4
+                .send(&Some(node.tailnet_address.ipv4.addr()));
+            self.pending_ipv6
+                .send(&Some(node.tailnet_address.ipv6.addr()));
+            if !self.pending_node.0.is_empty() {
+                self.pending_node.send(&Some(node.clone()));
             }
         }
     }
@@ -522,6 +563,42 @@ impl DialerActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct PendingCount;
+    impl Message<PendingCount> for ControlRunner {
+        type Reply = usize;
+        async fn handle(&mut self, _: PendingCount, _: &mut Context<Self, Self::Reply>) -> usize {
+            self.pending_ipv4.0.len() + self.pending_auth_requests.0.len()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_lookups_are_reaped_and_rejected_keys_wake_waiters()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let actor = ControlRunner::spawn(Params {
+            config: ts_control::Config::default(),
+            auth_key: None,
+            env: Env::new(ts_keys::NodeState::generate()),
+        });
+        let tick = Duration::from_millis(20);
+        for _ in 0..30 {
+            assert!(timeout(tick, actor.ask(Ipv4).send()).await.is_err());
+            assert!(timeout(tick, actor.ask(AuthUrl).send()).await.is_err());
+        }
+        assert_eq!(actor.ask(PendingCount).await?, 2);
+        let (ip, auth, _) =
+            tokio::join!(actor.ask(Ipv4).send(), actor.ask(AuthUrl).send(), async {
+                sleep(tick).await;
+                actor.tell(AuthResponse::KeyRejected).await
+            });
+        assert!(ip?.is_none());
+        assert_eq!(auth?, AuthResponse::KeyRejected);
+        assert_eq!(actor.ask(PendingCount).await?, 0);
+        assert!(actor.ask(Ipv6).await?.is_none());
+        assert!(actor.ask(SelfNode).await?.is_none());
+        actor.stop_gracefully().await?;
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn control_registers_and_accepts_updates_while_dial_is_pending()

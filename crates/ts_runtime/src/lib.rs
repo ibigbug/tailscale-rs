@@ -12,6 +12,7 @@ use crate::{
     multiderp::Multiderp, netstack_actor::NetstackActor, peer_tracker::PeerTracker,
 };
 
+mod connect_ready;
 /// Control runner.
 pub mod control_runner;
 mod dataplane;
@@ -34,6 +35,7 @@ mod src_filter;
 mod stunner;
 mod task;
 
+pub use connect_ready::ConnectReady;
 pub(crate) use env::Env;
 pub use error::{Error, ErrorKind};
 pub use kameo::actor::{ActorRef, Spawn};

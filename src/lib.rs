@@ -180,6 +180,7 @@ pub mod ssh;
 pub struct Device {
     runtime: ts_runtime::ActorRef<ts_runtime::Runtime>,
     channel: Channel,
+    connect_ready: ts_runtime::ConnectReady,
     shutting_down: Arc<AtomicBool>,
     ports: Arc<TcpPorts>,
 }
@@ -266,7 +267,7 @@ impl Device {
             .await
             .map_err(ts_runtime::Error::from)?;
 
-        let (channel,) = rt
+        let (channel, connect_ready) = rt
             .ask(ts_runtime::GetChannel)
             .await
             .map_err(ts_runtime::Error::from)?;
@@ -274,6 +275,7 @@ impl Device {
         Ok(Self {
             runtime: rt,
             channel,
+            connect_ready,
             shutting_down: Arc::new(AtomicBool::new(false)),
             ports: Arc::new(TcpPorts::new()),
         })
@@ -337,6 +339,8 @@ impl Device {
             true => self.ipv4_addr().await?.into(),
             false => self.ipv6_addr().await?.into(),
         };
+        // Right after startup, the address is known before it can be used.
+        self.connect_ready.wait(ip).await;
 
         let ephemeral_port = self.ports.take();
 

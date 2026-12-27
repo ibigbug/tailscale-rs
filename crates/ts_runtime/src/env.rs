@@ -10,10 +10,11 @@ use kameo::{
 };
 use kameo_actors::scheduler::Scheduler;
 use smol_str::SmolStr;
+use tokio::sync::watch;
 use ts_kv_store::Owner;
 
 use crate::{
-    Error, ErrorKind,
+    Error, ErrorKind, connect_ready,
     error::ResultExt,
     kv, registry,
     registry::{ErasedWeakRef, Forward, Registry},
@@ -28,6 +29,8 @@ pub struct Env {
 
     pub keys: Arc<ts_keys::NodeState>,
 
+    pub connect_ready: watch::Sender<connect_ready::State>,
+
     notifier: ts_kv_store_kameo::Notifier<kv::KvStore>,
 }
 
@@ -39,6 +42,7 @@ impl Env {
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),
             keys: Arc::new(keys),
+            connect_ready: watch::Sender::new(connect_ready::State::default()),
             notifier,
         }
     }

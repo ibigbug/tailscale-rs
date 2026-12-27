@@ -13,10 +13,11 @@ use ts_dataplane::async_tokio::{FromOverlay, Rx, ToOverlay, Tx};
 use ts_packet::PacketMut;
 use ts_transport::OverlayTransportId;
 
-use crate::{Error, env::Env, task::Task};
+use crate::{ConnectReady, Error, env::Env, task::Task};
 
 pub struct NetstackActor {
     channel: Channel,
+    env: Env,
 }
 
 impl kameo::Actor for NetstackActor {
@@ -79,23 +80,26 @@ impl kameo::Actor for NetstackActor {
 
         env.register(None, &slf).await?;
 
-        Ok(Self { channel })
+        Ok(Self { channel, env })
     }
 }
 
-/// Get a netstack command channel.
+/// Get a netstack command channel, and the state to wait for before connecting through it.
 #[derive(Debug, Copy, Clone)]
 pub struct GetChannel;
 
 impl Message<GetChannel> for NetstackActor {
-    type Reply = (Channel,);
+    type Reply = (Channel, ConnectReady);
 
     async fn handle(
         &mut self,
         _: GetChannel,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        (self.channel.clone(),)
+        (
+            self.channel.clone(),
+            ConnectReady::new(&self.env.connect_ready),
+        )
     }
 }
 
@@ -113,15 +117,16 @@ impl Message<Arc<ts_control::StateUpdate>> for NetstackActor {
 
         tracing::debug!(new_tailnet_ips = ?self_node.tailnet_address);
 
-        if let Err(e) = self
-            .channel
-            .set_ips([
-                self_node.tailnet_address.ipv4.addr().into(),
-                self_node.tailnet_address.ipv6.addr().into(),
-            ])
-            .await
-        {
+        let ips = [
+            self_node.tailnet_address.ipv4.addr().into(),
+            self_node.tailnet_address.ipv6.addr().into(),
+        ];
+        if let Err(e) = self.channel.set_ips(ips).await {
             tracing::error!(error = %e, "setting netstack ips");
+            return;
         }
+        self.env
+            .connect_ready
+            .send_modify(|ready| ready.set_ips(ips));
     }
 }

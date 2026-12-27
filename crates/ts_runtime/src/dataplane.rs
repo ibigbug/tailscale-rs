@@ -278,6 +278,13 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
         dp.or_out.swap(msg.inner.overlay_out_routes.clone());
 
         dp.ur_out.table = msg.inner.underlay_routes.clone();
+
+        // Updates are empty until the first DERP transports are known.
+        if !msg.inner.underlay_routes.is_empty() {
+            self.env
+                .connect_ready
+                .send_if_modified(|ready| !std::mem::replace(&mut ready.routed, true));
+        }
     }
 }
 

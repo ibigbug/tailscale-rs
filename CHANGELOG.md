@@ -9,6 +9,9 @@ an upstream release and are not officially supported by Tailscale.
 
 - Fixed (Rust API, network recovery trial): cloned devices share TCP source port allocation
   to avoid immediately reusing a recently closed connection to the same peer.
+- Fixed (Rust API, ts_runtime, network recovery trial): a TCP connection made right after startup
+  waits briefly for this node's address and the first peer routes to be applied. Previously it could
+  be reset, or lose its first SYN and take an extra second.
 - Fixed (ts_control, ts_runtime, network recovery trial): waiting for machine approval is no longer
   treated as a rejection. An expired node key keeps its login URL, and a refused registration is
   retried once per connection with the auth key added or left out.

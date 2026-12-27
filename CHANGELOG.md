@@ -34,6 +34,9 @@ an upstream release and are not officially supported by Tailscale.
   after 60 seconds while the peer is still acknowledging buffered data. With unacknowledged data, it
   is released after at most 120 seconds without progress; with an empty queue, the limit stays at 60
   seconds.
+- Added (ts_runtime, network recovery trial): a control connection that takes at least 2 seconds to
+  receive this node's own addresses logs one warning with the time spent in each stage. Login and
+  approval waits are not counted, and it does not indicate that peers or routes are ready.
 
 ## [0.8.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.8.1) - 2026-12-22
 

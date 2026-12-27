@@ -92,6 +92,9 @@ struct ControlSession {
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Connecting to control and receiving the self node is logged if it takes at least this long.
+const SLOW_START: Duration = Duration::from_secs(2);
+
 impl kameo::Actor for ControlRunner {
     type Args = Params;
     type Error = ControlRunnerError;
@@ -247,6 +250,7 @@ impl ControlSession {
         &mut self,
         established: &mut Option<Instant>,
     ) -> Result<(), ControlRunnerError> {
+        let started = Instant::now();
         let conn = self
             .params
             .env
@@ -258,6 +262,8 @@ impl ControlSession {
                 true,
             )
             .await?;
+        let connect_time = started.elapsed();
+        let mut register_time = Duration::ZERO;
         // On reconnect try the registered node first. An ephemeral node
         // may have been deleted while offline. Only then try the original
         // enrollment key once, without resending it on every map reconnect.
@@ -269,6 +275,7 @@ impl ControlSession {
         let mut login_url = None;
         loop {
             let interactive = followup.is_some();
+            let requested = Instant::now();
             let register = ts_control::register(
                 &self.params.config,
                 &self.params.config.server_url,
@@ -290,6 +297,10 @@ impl ControlSession {
                     .await
                     .map_err(|_| ControlError::NetworkError(Operation::Registration))?
             };
+            // Waiting for the user to log in says nothing about the network.
+            if !interactive {
+                register_time += requested.elapsed();
+            }
             let Some(owner) = self.owner.upgrade() else {
                 return Ok(());
             };
@@ -302,6 +313,8 @@ impl ControlSession {
                     drop(owner);
                     enroll = false;
                     followup = None;
+                    // Polls during a long approval must not add up to a slow start.
+                    register_time = Duration::ZERO;
                     sleep(Duration::from_secs(30)).await;
                     continue;
                 }
@@ -333,14 +346,21 @@ impl ControlSession {
                 }
             }
         }
+        let requested = Instant::now();
         let updates = map_stream(self.map_request(true, &conn).await?);
         tokio::pin!(updates);
-        *established = Some(Instant::now());
+        let opened = Instant::now();
+        *established = Some(opened);
+        let mut stages = Some([connect_time, register_time, opened - requested]);
         tracing::info!("control map stream established");
         loop {
             tokio::select! {
                 next = updates.next() => {
                     let update = next.ok_or(ControlError::NetworkError(Operation::MapRequest))?;
+                    // Measure on receipt, before a ping reply can add to the time.
+                    if let Some(report) = slow_start(&mut stages, &update, || opened.elapsed()) {
+                        tracing::warn!("{report}");
+                    }
                     if update.ping.is_some() {
                         let ping = handle_ping(&update, &self.params.config.server_url, &conn);
                         if let Err(error) = timeout(REQUEST_TIMEOUT, ping).await
@@ -411,6 +431,37 @@ impl ControlSession {
             .map_err(|_| ControlError::NetworkError(Operation::MapRequest))?
             .map_err(ControlError::from)
     }
+}
+
+/// Describe a slow start when `update` is the first of a connection to carry the self node.
+///
+/// This measures the wait for this device's own addresses, excluding login and approval. It does
+/// not show that routes are reachable, that a full peer list arrived or that the data path works.
+///
+/// `stages` holds the time to dial, register and get the map response headers. It is taken by the
+/// first update with a self node, so later updates are never reported and do not call `elapsed`.
+/// The numbers are part of the text because a log bridge may drop fields.
+fn slow_start(
+    stages: &mut Option<[Duration; 3]>,
+    update: &StateUpdate,
+    elapsed: impl FnOnce() -> Duration,
+) -> Option<String> {
+    update.node.as_ref()?;
+    let [dial, registration, headers] = stages.take()?;
+    let self_node = elapsed();
+    let total = dial + registration + headers + self_node;
+    if total < SLOW_START {
+        return None;
+    }
+    Some(format!(
+        "slow control startup: {} ms (dial {} ms, registration {} ms, map headers {} ms, \
+         self node {} ms)",
+        total.as_millis(),
+        dial.as_millis(),
+        registration.as_millis(),
+        headers.as_millis(),
+        self_node.as_millis(),
+    ))
 }
 
 /// Handle a refused registration. `None` means to retry with the key added or
@@ -595,6 +646,50 @@ mod tests {
         type Reply = usize;
         async fn handle(&mut self, _: PendingCount, _: &mut Context<Self, Self::Reply>) -> usize {
             self.pending_ipv4.len() + self.pending_auth_requests.len()
+        }
+    }
+
+    #[test]
+    fn slow_start_is_reported_once_for_the_first_self_node() {
+        let key = ts_keys::NodeState::generate().node_keys.public;
+        let own = crate::peer_tracker::tests::node(1, "self", key);
+        let update = |node, peer_update| StateUpdate {
+            derp: None,
+            node,
+            peer_update,
+            ping: None,
+            packetfilter: None,
+            pop_browser_url: None,
+            dial_plan: None,
+        };
+        let full = |peer| Some(ts_control::PeerUpdate::Full(vec![peer]));
+        let keepalive = update(None, None);
+        let peers_only = update(None, full(own.clone()));
+        let node_only = update(Some(own.clone()), None);
+        let node_and_peers = update(Some(own.clone()), full(own));
+        let ms = Duration::from_millis;
+        let stages = Some([ms(1500), ms(200), ms(100)]);
+        let unread = || -> Duration { panic!("the clock must not be read") };
+
+        let slow = "slow control startup: 2000 ms (dial 1500 ms, registration 200 ms, \
+                    map headers 100 ms, self node 200 ms)";
+        for first in [&node_only, &node_and_peers] {
+            for (self_node, expected) in [(ms(200), Some(slow)), (ms(199), None)] {
+                // Updates without the self node do not end the measurement.
+                let mut pending = stages;
+                for early in [&keepalive, &peers_only] {
+                    assert_eq!(slow_start(&mut pending, early, unread), None);
+                    assert_eq!(pending, stages);
+                }
+                assert_eq!(
+                    slow_start(&mut pending, first, || self_node).as_deref(),
+                    expected
+                );
+                // Slow or fast, nothing after the first self node is measured or reported.
+                for later in [&keepalive, &peers_only, &node_only, &node_and_peers] {
+                    assert_eq!(slow_start(&mut pending, later, unread), None);
+                }
+            }
         }
     }
 

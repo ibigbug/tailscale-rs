@@ -1,9 +1,10 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use kameo::{
     actor::ActorRef,
     message::{Context, Message},
 };
+use tokio::time::timeout;
 use ts_bart::RoutingTable;
 use ts_dataplane::overlay_router::{
     inbound::RouteAction as InboundRouteAction, outbound::RouteAction as OutboundRouteAction,
@@ -16,6 +17,7 @@ use crate::{
     multiderp::DerpTransportMap,
     path_discoverer::{BestPathMap, BestPaths},
     peer_tracker::PeerState,
+    retained_bus::GetRetained,
 };
 
 pub struct RouteUpdater {
@@ -29,7 +31,37 @@ pub struct RouteUpdater {
 
 const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("route updater");
 
+/// The longest wait for the bus in [`RouteUpdater::restore`].
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(1);
+
 impl RouteUpdater {
+    /// Continue with the current state after a supervised restart.
+    ///
+    /// The new instance has the same actor ID, so the bus does not send it the retained messages
+    /// again. The dataplane may still use a path which was withdrawn in the meantime, so the routes
+    /// are published once even if there are no direct paths.
+    async fn restore(&mut self) {
+        let bus = &self.env.bus;
+        let retained = async {
+            let derp = bus.ask(GetRetained::<DerpTransportMap>::default()).await;
+            let paths = bus.ask(GetRetained::<BestPaths>::default()).await;
+            (derp.ok().flatten(), paths.ok().flatten())
+        };
+        // The bus may be waiting for room in this mailbox, which is not read before startup ends.
+        let Ok((derp, paths)) = timeout(RESTORE_TIMEOUT, retained).await else {
+            tracing::warn!("the bus did not answer, starting without the previous routes");
+            return;
+        };
+        if derp.is_none() && paths.is_none() {
+            // This is the first start.
+            return;
+        }
+
+        self.derp_transport_map = derp.unwrap_or_default();
+        self.best_paths = paths.unwrap_or_default().0;
+        self.publish_peer_routes().await;
+    }
+
     fn build_peer_routes(&self) -> PeerRoutesInner {
         let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
 
@@ -116,12 +148,15 @@ impl kameo::Actor for RouteUpdater {
 
         env.register(None, &slf).await?;
 
-        Ok(Self {
+        let mut updater = Self {
             default_overlay_transport: default_transport,
             derp_transport_map: Default::default(),
             best_paths: Default::default(),
             env,
-        })
+        };
+        updater.restore().await;
+
+        Ok(updater)
     }
 }
 
@@ -225,5 +260,69 @@ impl Message<BestPaths> for RouteUpdater {
         self.best_paths = new_bps;
 
         self.publish_peer_routes().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use kameo::actor::Spawn;
+    use ts_control::PeerUpdate;
+    use ts_derp::RegionId;
+    use ts_keys::{NodePublicKey, NodeState};
+
+    use super::*;
+    use crate::peer_tracker::{
+        PeerTracker,
+        tests::{apply, node},
+    };
+
+    /// The last published routes, once all actors are idle.
+    async fn routes(env: &Env) -> Arc<PeerRoutesInner> {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let query = GetRetained::<PeerRouteUpdate>::default();
+        env.bus.ask(query).await.unwrap().unwrap().inner
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_keeps_the_routes_and_accepts_a_withdrawal() {
+        let env = Env::new(NodeState::generate());
+        let tracker = PeerTracker::spawn(env.clone());
+        // The supervisor is only needed for the restart, so any running actor will do.
+        RouteUpdater::supervise(&tracker, (env.clone(), OverlayTransportId(0)))
+            .spawn()
+            .await;
+
+        let (derp, udp) = (UnderlayTransportId(1), UnderlayTransportId(2));
+        let region = RegionId(NonZeroU32::MIN);
+        let regions = DerpTransportMap(Arc::new([(region, derp)].into()));
+        env.publish(regions).await.unwrap();
+        let mut peer = node(1, "peer", NodePublicKey::random());
+        peer.derp_region = Some(region);
+        let state = apply(&env, &tracker, PeerUpdate::Full(vec![peer])).await;
+        let peer = *state.upserts.iter().next().unwrap();
+        let via = |routes: &PeerRoutesInner| routes.underlay_routes.get(&peer).map(|(id, _)| *id);
+        assert_eq!(via(routes(&env).await.as_ref()), Some(derp));
+
+        let ep = DynEndpoint::udp(([192, 0, 2, 1], 41641).into());
+        let direct = BestPaths(Arc::new([(peer, (udp, ep))].into()));
+        // The path is withdrawn after the restart, or while no instance is running.
+        for during_restart in [false, true] {
+            env.publish(direct.clone()).await.unwrap();
+            let before = routes(&env).await;
+            assert_eq!(via(&before), Some(udp));
+            env.publish(direct.clone()).await.unwrap();
+            assert!(Arc::ptr_eq(&before, &routes(&env).await), "no change");
+
+            env.lookup::<RouteUpdater>(None).await.unwrap().kill();
+            if !during_restart {
+                let restored = routes(&env).await;
+                assert!(!Arc::ptr_eq(&before, &restored), "not restarted");
+                assert_eq!(via(&restored), Some(udp));
+            }
+            env.publish(BestPaths::default()).await.unwrap();
+            assert_eq!(via(routes(&env).await.as_ref()), Some(derp));
+        }
     }
 }

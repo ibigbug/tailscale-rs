@@ -27,6 +27,7 @@ url.workspace = true
 [dev-dependencies]
 reqwest.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-test.workspace = true
 ts_control_serde.workspace = true
 ts_test_util.workspace = true

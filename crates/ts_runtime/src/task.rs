@@ -125,11 +125,12 @@ where
 
         if handle.is_finished()
             && let Err(e) = handle.detach().await
+            && let Ok(panic) = e.try_into_panic()
         {
-            // The task was never canceled because it was still in the abort handle (the
-            // only way this particular task would be canceled), so the error must be due to
-            // a panic. Rethrow it here to make it appear as this actor's panic to kameo.
-            std::panic::resume_unwind(e.into_panic())
+            // Rethrow the task's panic here to make it appear as this actor's panic to kameo.
+            // Cancellation is ignored: runtime shutdown can cancel the task even though we
+            // never triggered the abort handle.
+            std::panic::resume_unwind(panic)
         }
 
         Ok(())
@@ -242,5 +243,31 @@ mod test {
 
         let result = task.get_shutdown_result().unwrap().unwrap_err();
         assert!(matches!(result, HookError::Panicked(_)));
+    }
+
+    /// Runtime shutdown cancels the task without going through its abort handle.
+    #[test]
+    fn runtime_shutdown_cancel_is_not_panic() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+
+        // Run the actor on its own thread so it always outlives the runtime's workers.
+        let task = runtime.block_on(async {
+            let task = Task::spawn_in_thread(core::future::pending::<()>());
+            task.wait_for_startup().await;
+            task
+        });
+
+        // Joins the worker, so the task has finished as cancelled before the actor stops.
+        drop(runtime);
+        task.kill();
+
+        let result = tokio_test::block_on(task.wait_for_shutdown_result());
+        assert!(
+            matches!(result, Ok(ActorStopReason::Killed)),
+            "cancellation reported as a failure: {result:?}"
+        );
     }
 }

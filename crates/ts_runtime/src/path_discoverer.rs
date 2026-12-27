@@ -51,6 +51,7 @@ use crate::{
     disco::{Disco, SendDisco},
     env::Env,
     peer_tracker::PeerState,
+    route_updater::PeerRouteUpdate,
 };
 
 /// Top-level actor responsible for coordinating path discovery for peers.
@@ -59,6 +60,8 @@ use crate::{
 pub struct PathDiscoverer {
     active_peers: ActivePeers,
     best_paths: BestPathMap,
+    /// The latest routes, to find the next hop of a pending dial.
+    routes: PeerRouteUpdate,
     env: Env,
 }
 
@@ -80,11 +83,13 @@ impl kameo::Actor for PathDiscoverer {
     async fn on_start(env: Env, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         env.subscribe::<ActivePeers>(&slf).await?;
         env.subscribe::<PeerBestPath>(&slf).await?;
+        env.subscribe::<PeerRouteUpdate>(&slf).await?;
         env.register(None, &slf).await?;
 
         Ok(Self {
             env,
             best_paths: Default::default(),
+            routes: Default::default(),
             active_peers: Default::default(),
         })
     }
@@ -171,6 +176,14 @@ impl Message<PeerBestPath> for PathDiscoverer {
     }
 }
 
+impl Message<PeerRouteUpdate> for PathDiscoverer {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: PeerRouteUpdate, _: &mut Context<Self, Self::Reply>) {
+        self.routes = msg;
+    }
+}
+
 /// A pending TCP dial may need an earlier path check for its next hop.
 pub struct DialPending(pub IpAddr);
 
@@ -181,20 +194,11 @@ impl Message<DialPending> for PathDiscoverer {
         use ts_bart::RoutingTable;
         use ts_dataplane::overlay_router::outbound::RouteAction;
 
-        use crate::{retained_bus::GetRetained, route_updater::PeerRouteUpdate};
-
         // Use the actual route including subnet routers. Never wake idle
         // peers or probe peers already using a relay.
-        if self.best_paths.is_empty() {
-            return;
-        }
-        let routes = self
-            .env
-            .bus
-            .ask(GetRetained::<PeerRouteUpdate>::default())
-            .await;
-        if let Ok(Some(routes)) = routes
-            && let Some(RouteAction::Wireguard(id)) = routes.inner.overlay_out_routes.lookup(msg.0)
+        // Do not ask the bus for the routes: it may be waiting for room in this mailbox.
+        let routes = &self.routes.inner.overlay_out_routes;
+        if let Some(RouteAction::Wireguard(id)) = routes.lookup(msg.0)
             && self.best_paths.contains_key(id)
         {
             let _ = self
@@ -844,7 +848,7 @@ mod tests {
         use ts_bart::RoutingTable;
         use ts_dataplane::overlay_router::outbound::RouteAction;
 
-        use crate::route_updater::{PeerRouteUpdate, PeerRoutesInner};
+        use crate::route_updater::PeerRoutesInner;
 
         let discoverer = PathDiscoverer::spawn(env.clone());
         let active: ActivePeers = Arc::new([PeerId(1)].into());

@@ -4,7 +4,7 @@ extern crate ts_netstack_smoltcp as netstack;
 
 use std::sync::Arc;
 
-use kameo::message::Context;
+use kameo::{mailbox, message::Context};
 use tokio::sync::Mutex;
 
 use crate::{
@@ -12,6 +12,8 @@ use crate::{
     multiderp::Multiderp, netstack_actor::NetstackActor, peer_tracker::PeerTracker,
 };
 
+#[cfg(test)]
+mod bus_liveness_tests;
 mod connect_ready;
 /// Control runner.
 pub mod control_runner;
@@ -85,7 +87,9 @@ impl kameo::Actor for Runtime {
             .ask::<DataplaneActor, _>(None, dataplane::NewOverlayTransport, true)
             .await?;
 
-        disco::Disco::supervise(&slf, env.clone()).spawn().await;
+        disco::Disco::supervise(&slf, env.clone())
+            .spawn_with_mailbox(mailbox::bounded(disco::MAILBOX_CAPACITY))
+            .await;
 
         Multiderp::supervise(&slf, env.clone()).spawn().await;
         direct::DirectActor::supervise(&slf, env.clone())

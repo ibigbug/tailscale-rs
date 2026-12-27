@@ -11,6 +11,18 @@ use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 use crate::{dataplane::IncomingDiscoMsg, env::Env};
 
+/// How many endpoints of one `CallMeMaybe` are pinged. The protocol sets no limit, and a DERP frame
+/// has room for about 3600.
+///
+/// This many pings fit into the default mailbox of the actor which sends them. Peers normally have
+/// far fewer endpoints.
+pub const MAX_CALL_ME_MAYBE_ENDPOINTS: usize = 64;
+
+/// Mailbox size for [`Disco`]. One message can turn into many pings on the unbounded bus, so further
+/// messages must wait before the bus rather than pile up here. This cannot block the bus for long,
+/// as [`Disco`] never waits for it.
+pub const MAILBOX_CAPACITY: usize = 1;
+
 pub struct Disco {
     env: Env,
 }
@@ -51,7 +63,12 @@ impl Message<IncomingDiscoMsg> for Disco {
                     return;
                 };
 
-                for ep in &cmm.endpoints {
+                let count = cmm.endpoints.len();
+                if count > MAX_CALL_ME_MAYBE_ENDPOINTS {
+                    tracing::debug!(count, "call me maybe has too many endpoints");
+                }
+
+                for ep in cmm.endpoints.iter().take(MAX_CALL_ME_MAYBE_ENDPOINTS) {
                     let addr = ep.socket_addr();
                     let ep = DynEndpoint::udp(ep.socket_addr());
 

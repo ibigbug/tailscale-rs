@@ -5,6 +5,7 @@ use kameo::{
     Reply,
     actor::{ActorRef, Spawn, WeakActorRef},
     error::SendError,
+    mailbox,
     message::{Context, Message},
     reply::{BoxReplySender, ForwardedReply, ReplySender},
 };
@@ -38,7 +39,10 @@ impl Env {
     pub fn new(keys: ts_keys::NodeState) -> Self {
         let notifier = ts_kv_store_kameo::Notifier::new();
         Self {
-            bus: RetainedBus::spawn_default(),
+            // The bus waits for room in its subscribers' mailboxes, and most subscribers publish
+            // while handling a message. If they had to wait for room in the bus as well, both
+            // could wait forever. Packets from the network are limited by `publish_delivered`.
+            bus: RetainedBus::spawn_with_mailbox(RetainedBus::default(), mailbox::unbounded()),
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),
             keys: Arc::new(keys),
@@ -93,6 +97,21 @@ impl Env {
             .with_actor_info(&self.bus)?;
 
         Ok(())
+    }
+
+    /// Like [`publish_noretain`][Env::publish_noretain], but wait until every subscriber has the
+    /// message in its mailbox. This keeps a fast source from flooding the bus.
+    ///
+    /// Bus subscribers must not wait for this in a message handler, as the bus may be waiting for
+    /// them.
+    pub async fn publish_delivered<M>(&self, msg: M) -> Result<(), Error>
+    where
+        M: Clone + Send + 'static,
+    {
+        self.bus
+            .ask(crate::retained_bus::Publish::unretained(msg))
+            .await
+            .with_actor_info(&self.bus)
     }
 
     /// Register an actor in the registry under the specified `name`. If `None`, the actor is

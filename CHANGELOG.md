@@ -37,6 +37,9 @@ an upstream release and are not officially supported by Tailscale.
 - Added (ts_runtime, network recovery trial): a control connection that takes at least 2 seconds to
   receive this node's own addresses logs one warning with the time spent in each stage. Login and
   approval waits are not counted, and it does not indicate that peers or routes are ready.
+- Fixed (ts_runtime, network recovery trial): a burst of peer discovery messages, such as a backlog
+  read after the process was suspended, no longer permanently stops path and route updates. At most
+  64 endpoints from one `CallMeMaybe` message are probed.
 - Fixed (ts_netcheck, network recovery trial): measuring relay latency no longer keeps a CPU
   core busy or waits forever when relays accept a connection but never answer. It ends after at most
   10 seconds, or `min_timeout` if longer, and keeps the regions measured so far.

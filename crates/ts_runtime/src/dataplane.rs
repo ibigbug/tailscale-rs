@@ -3,7 +3,6 @@ use std::{
     sync::Arc,
 };
 
-use futures_util::StreamExt;
 use kameo::{
     actor::{ActorRef, Spawn},
     message::{Context, Message, StreamMessage},
@@ -83,8 +82,6 @@ impl AsRef<Packet<Plaintext>> for IncomingDiscoMsg {
     }
 }
 
-struct DiscoInternal(DiscoBatch);
-
 #[derive(Debug, Clone)]
 #[expect(dead_code)]
 pub struct IncomingStunMsg {
@@ -93,29 +90,33 @@ pub struct IncomingStunMsg {
     pub pkt: ts_packet::Packet,
 }
 
-struct StunInternal(StunBatch);
-
 impl kameo::Actor for DataplaneActor {
     type Args = Env;
     type Error = Error;
 
     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let (dataplane, disco, stun, active_peers) =
+        let (dataplane, mut disco, mut stun, active_peers) =
             ts_dataplane::async_tokio::DataPlane::new(env.keys.node_keys.clone());
 
         let dataplane = Arc::new(dataplane);
 
-        slf.attach_stream(
-            tokio_stream::wrappers::UnboundedReceiverStream::new(disco).map(DiscoInternal),
-            (),
-            (),
-        );
-
-        slf.attach_stream(
-            tokio_stream::wrappers::UnboundedReceiverStream::new(stun).map(StunInternal),
-            (),
-            (),
-        );
+        // This waits for the bus, so it cannot be done in a message handler: the bus may be waiting
+        // to deliver a route update to this actor.
+        let owner = slf.clone();
+        let packet_env = env.clone();
+        Task::spawn_link(&slf, async move {
+            loop {
+                let published = tokio::select! {
+                    _ = owner.wait_for_shutdown() => break,
+                    Some(batch) = disco.recv() => Self::publish_disco(&packet_env, batch).await,
+                    Some(batch) = stun.recv() => Self::publish_stun(&packet_env, batch).await,
+                };
+                if published.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
 
         slf.attach_stream(
             tokio_stream::wrappers::WatchStream::new(active_peers),
@@ -143,19 +144,9 @@ impl kameo::Actor for DataplaneActor {
     }
 }
 
-impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
-    type Reply = ();
-
-    async fn handle(
-        &mut self,
-        msg: StreamMessage<DiscoInternal, (), ()>,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) {
-        let (transport_id, ep, bufs) = match msg {
-            StreamMessage::Next(pkt) => pkt.0,
-            _ => return,
-        };
-
+impl DataplaneActor {
+    /// Decrypt disco packets and deliver them to the bus subscribers.
+    async fn publish_disco(env: &Env, (transport_id, ep, bufs): DiscoBatch) -> Result<(), Error> {
         for mut buf in bufs {
             let pkt = tracing::debug_span!(
                 "disco_ingest",
@@ -177,7 +168,7 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                 tracing::Span::current()
                     .record("sender_disco", tracing::field::display(pkt.sender_pubkey()));
 
-                if let Err(e) = pkt.decrypt_in_place(&self.env.keys.disco_keys.private) {
+                if let Err(e) = pkt.decrypt_in_place(&env.keys.disco_keys.private) {
                     tracing::error!(error = %e, "decrypting disco message");
                     return None;
                 };
@@ -200,42 +191,26 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                 Some(pkt)
             });
 
-            if let Some(pkt) = pkt
-                && self.env.publish_noretain(pkt).await.is_err()
-            {
-                return;
+            if let Some(pkt) = pkt {
+                env.publish_delivered(pkt).await?;
             }
         }
+
+        Ok(())
     }
-}
 
-impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
-    type Reply = ();
-
-    async fn handle(
-        &mut self,
-        msg: StreamMessage<StunInternal, (), ()>,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) {
-        let (transport_id, ep, pkts) = match msg {
-            StreamMessage::Next(pkt) => pkt.0,
-            _ => return,
-        };
-
+    /// Deliver STUN packets to the bus subscribers.
+    async fn publish_stun(env: &Env, (transport_id, ep, pkts): StunBatch) -> Result<(), Error> {
         for pkt in pkts {
-            if self
-                .env
-                .publish_noretain(IncomingStunMsg {
-                    transport: transport_id,
-                    pkt: pkt.freeze(),
-                    sender: ep.clone(),
-                })
-                .await
-                .is_err()
-            {
-                return;
-            }
+            env.publish_delivered(IncomingStunMsg {
+                transport: transport_id,
+                pkt: pkt.freeze(),
+                sender: ep.clone(),
+            })
+            .await?;
         }
+
+        Ok(())
     }
 }
 
